@@ -4,6 +4,16 @@ All notable TAUREON V4 changes will be documented here.
 
 ## [Unreleased]
 
+### MIDI engine
+
+- WMS: a message larger than the connection's limit per transmission (684 words in
+  Preview 11, about 2 KB of SysEx) is now handed to Windows MIDI Services in several
+  calls, split between whole UMP packets, instead of being rejected whole. The limit is
+  read from the connection. The first refused call stops the transfer and `send()`
+  fails, naming how many words had been accepted. An opt-in local loopback check
+  (`stage3_local_wms_large_sysex`) sends a 64 KiB SysEx. The transport change has not
+  been compiled or run against Windows MIDI Services in CI; hardware is not validated.
+
 ### Diagnostics
 
 - The Diagnostics tab has a "Check MIDI engines" button. It lists WMS and WinMM

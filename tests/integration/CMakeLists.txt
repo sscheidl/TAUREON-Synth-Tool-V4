@@ -59,6 +59,15 @@ if(TARGET taureon_wms_transport)
         RESOURCE_LOCK "local-midi-environment"
         SKIP_RETURN_CODE 77
         TIMEOUT 180)
+    add_test(NAME stage3_local_wms_large_sysex
+        COMMAND "${TAUREON_PWSH_EXECUTABLE}" -NoProfile -ExecutionPolicy Bypass
+                -File "${PROJECT_SOURCE_DIR}/tools/RunStage3WmsLoopback.ps1"
+                -Executable "$<TARGET_FILE:stage3_wms_local>" -Cycles 1 -LargeSysExBytes 65536)
+    set_tests_properties(stage3_local_wms_large_sysex PROPERTIES
+        LABELS "stage3;local-midi;integration;wms;byte-integrity;large-data"
+        RESOURCE_LOCK "local-midi-environment"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 180)
 endif()
 
 if(TAUREON_BUILD_STAGE1_SPIKES)

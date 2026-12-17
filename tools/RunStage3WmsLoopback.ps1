@@ -4,7 +4,12 @@ param(
     [string]$Executable,
 
     [ValidateRange(1, 1000)]
-    [int]$Cycles = 100
+    [int]$Cycles = 100,
+
+    # 0 skips the large-SysEx check. Otherwise one SysEx of this many bytes is sent as a
+    # single message and must arrive byte-exactly (issue #31).
+    [ValidateRange(0, 1048576)]
+    [int]$LargeSysExBytes = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -54,6 +59,11 @@ try {
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
     if ($LASTEXITCODE -ne 0) { throw 'Stage 3 realtime transport regression failed.' }
+
+    if ($LargeSysExBytes -gt 0) {
+        & $Executable --large-sysex $nameB $nameA $LargeSysExBytes
+        if ($LASTEXITCODE -ne 0) { throw 'Stage 3 large SysEx transfer failed.' }
+    }
 }
 finally {
     Remove-Loopback

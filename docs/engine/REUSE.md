@@ -119,6 +119,11 @@ thread and may request cancellation, but may not call `wait()`, destroy the engi
 or throw. A transport `send()` that blocks can also block `wait()` beyond the
 configured timeout, which is checked between sends.
 
+A WMS message may exceed the connection's word limit per transmission; the transport
+splits it between whole UMP packets and submits the parts in order with the same
+timestamp. If Windows MIDI Services refuses a part, the rest is not sent and `send()`
+fails; the device may then hold a partial message. Parts are submitted without pacing.
+
 ## Current capability boundary
 
 - MIDI 1.0 parsing includes polyphonic key pressure (Poly AT), channel pressure,
