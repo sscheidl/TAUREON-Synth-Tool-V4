@@ -90,8 +90,12 @@ Result<void> WinmmInputBuffer::unprepare() {
 bool WinmmInputBuffer::submitted() const noexcept { return submitted_; }
 MIDIHDR* WinmmInputBuffer::native_header() noexcept { return &header_; }
 
+std::size_t WinmmInputBuffer::recorded_size() const noexcept {
+    return (std::min)(static_cast<std::size_t>(header_.dwBytesRecorded), bytes_.size());
+}
+
 std::vector<std::uint8_t> WinmmInputBuffer::recorded_bytes() const {
-    const auto count = (std::min)(static_cast<std::size_t>(header_.dwBytesRecorded), bytes_.size());
+    const auto count = recorded_size();
     return {bytes_.begin(), bytes_.begin() + static_cast<std::ptrdiff_t>(count)};
 }
 

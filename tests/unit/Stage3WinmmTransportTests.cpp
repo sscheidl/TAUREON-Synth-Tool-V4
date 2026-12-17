@@ -13,10 +13,13 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cwchar>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <variant>
@@ -24,6 +27,21 @@
 
 using namespace taureon::midi;
 using namespace taureon::midi::winmm;
+
+// Allocation-failure injection for the receiver's copy of long-message bytes: the next
+// allocation of exactly this many bytes fails once. 0 disables it.
+static std::atomic<std::size_t> fail_allocation_of_size{0};
+
+void* operator new(const std::size_t size) {
+    auto expected = size;
+    if (size != 0 && fail_allocation_of_size.compare_exchange_strong(expected, 0)) {
+        throw std::bad_alloc();
+    }
+    if (void* memory = std::malloc(size == 0 ? 1 : size)) return memory;
+    throw std::bad_alloc();
+}
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
 
 namespace {
 
@@ -40,7 +58,15 @@ public:
 
     MMRESULT add_input(HMIDIIN handle, MIDIHDR& header) override {
         if (!input_open || handle != input_handle) return MMSYSERR_INVALHANDLE;
-        std::scoped_lock lock(input_mutex);
+        std::unique_lock lock(input_mutex);
+        if (block_next_add) {
+            block_next_add = false;
+            add_blocked = true;
+            input_changed.notify_all();
+            input_changed.wait(lock, [&] { return release_add; });
+            add_blocked = false;
+            release_add = false;
+        }
         if (fail_next_add) {
             fail_next_add = false;
             return MMSYSERR_ERROR;
@@ -144,6 +170,12 @@ public:
             std::scoped_lock lock(input_mutex);
             submitted = submitted_headers;
             submitted_headers.clear();
+            if (defer_last_reset_header && !submitted.empty()) {
+                // A driver thread that reports the last header only after midiInReset
+                // has returned to its caller.
+                deferred_reset_header = submitted.back();
+                submitted.pop_back();
+            }
         }
         for (auto* header : submitted) {
             header->dwBytesRecorded = 0;
@@ -277,6 +309,46 @@ public:
             input_handle, message, input_instance, reinterpret_cast<DWORD_PTR>(header), timestamp);
     }
 
+    // Reports the header that reset_input held back, with two recorded bytes.
+    void return_deferred_reset_header() {
+        MIDIHDR* header{};
+        {
+            std::scoped_lock lock(input_mutex);
+            header = deferred_reset_header;
+            deferred_reset_header = nullptr;
+        }
+        if (header == nullptr) return;
+        header->lpData[0] = static_cast<char>(0xF0);
+        header->lpData[1] = 0x7D;
+        header->dwBytesRecorded = 2;
+        reinterpret_cast<InputCallback>(input_callback)(
+            input_handle, MIM_LONGDATA, input_instance, reinterpret_cast<DWORD_PTR>(header), 0);
+    }
+
+    bool has_deferred_reset_header() {
+        std::scoped_lock lock(input_mutex);
+        return deferred_reset_header != nullptr;
+    }
+
+    void block_one_input_requeue() {
+        std::scoped_lock lock(input_mutex);
+        block_next_add = true;
+    }
+
+    bool wait_until_input_requeue_is_blocked() {
+        std::unique_lock lock(input_mutex);
+        return input_changed.wait_for(lock, std::chrono::seconds(5), [&] { return add_blocked; });
+    }
+
+    void release_blocked_input_requeue() {
+        {
+            std::scoped_lock lock(input_mutex);
+            release_add = true;
+            block_next_add = false;
+        }
+        input_changed.notify_all();
+    }
+
     void block_one_short_send() {
         std::scoped_lock lock(block_mutex);
         block_next_short = true;
@@ -321,6 +393,11 @@ public:
     MIDIHDR* pending_long{};
     int output_unprepare_failures{};
     bool fail_next_add{};
+    bool block_next_add{};
+    bool add_blocked{};
+    bool release_add{};
+    bool defer_last_reset_header{};
+    MIDIHDR* deferred_reset_header{};
     int input_close_failures{};
     std::vector<MIDIHDR*> input_headers;
     std::vector<MIDIHDR*> submitted_headers;
@@ -596,6 +673,14 @@ void sustained_queue_overflow_taints_each_affected_frame() {
     api->emit_long({0xF7});
     api->emit_short(0x000000F8u, 2001);
     api->emit_long({0xF0, 0x12, 0xF7});
+    // The receiver publishes asynchronously. Let it see the whole flood against the
+    // blocked worker before the worker resumes: 76 of the first 1100 and the single
+    // message between the two long buffers do not fit.
+    for (int attempt = 0; attempt < 5000 && transport.diagnostics().dropped_events < 77;
+         ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    TAUREON_REQUIRE(transport.diagnostics().dropped_events == 77);
     api->release_blocked_short_send();
     blocked_sender.join();
     TAUREON_REQUIRE(send_succeeded);
@@ -898,16 +983,61 @@ std::vector<std::uint8_t> patterned_sysex(const std::size_t size) {
     return bytes;
 }
 
-// Feeds one SysEx to the transport in driver-sized pieces and checks after every piece
-// that the driver still holds the whole pool: a returned header is back in the queue
-// by the time the native callback returns.
+// Runs on every exit from a test, including a failed requirement: it opens the fake's
+// gates, joins helper threads and closes the transport before the state its handler
+// uses goes away. Declare it last.
+struct AtExit {
+    std::function<void()> action;
+    ~AtExit() {
+        if (action) action();
+    }
+};
+
+// Parks the transport worker inside the stream handler until released.
+struct HandlerGate {
+    void pass() {
+        std::unique_lock lock(mutex);
+        entered = true;
+        changed.notify_all();
+        changed.wait(lock, [&] { return released; });
+    }
+    bool wait_until_entered() {
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock, std::chrono::seconds(5), [&] { return entered; });
+    }
+    void release() {
+        {
+            std::scoped_lock lock(mutex);
+            released = true;
+        }
+        changed.notify_all();
+    }
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool entered{};
+    bool released{};
+};
+
+// The receiver hands a returned header back on its own thread; wait for that.
+bool wait_for_pool(RealtimeApi& api, const std::size_t count) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (api.submitted_input_count() != count) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    return true;
+}
+
+// Feeds one SysEx in driver-sized pieces and requires, after every piece, that the
+// driver holds the whole pool again although the worker is busy.
 void emit_in_pieces(RealtimeApi& api, const std::vector<std::uint8_t>& sysex,
                     const std::size_t piece, const std::size_t pool_count) {
     for (std::size_t offset = 0; offset < sysex.size(); offset += piece) {
         const auto count = (std::min)(piece, sysex.size() - offset);
         api.emit_long({sysex.begin() + static_cast<std::ptrdiff_t>(offset),
                        sysex.begin() + static_cast<std::ptrdiff_t>(offset + count)});
-        TAUREON_REQUIRE(api.submitted_input_count() == pool_count);
+        TAUREON_REQUIRE(wait_for_pool(api, pool_count));
     }
 }
 
@@ -929,21 +1059,44 @@ void input_pool_has_the_documented_default_size() {
     TAUREON_REQUIRE(api->submitted_input_count() == 0);
 }
 
+void invalid_input_pool_is_rejected_before_any_header_is_prepared() {
+    for (const auto& pool : {WinmmInputPool{0, 4096, 1024}, WinmmInputPool{4, 0, 1024}}) {
+        auto api = std::make_shared<RealtimeApi>();
+        api->pool = pool;
+        auto transport = WinmmTransportTestAccess::create(api);
+        const auto endpoints = transport->enumerate();
+        TAUREON_REQUIRE(endpoints);
+        const auto opened = transport->open({endpoints.value()[0].identity, std::nullopt});
+        TAUREON_REQUIRE(!opened);
+        TAUREON_REQUIRE(opened.error().code == MidiErrorCode::invalid_argument);
+        TAUREON_REQUIRE(api->input_headers.empty());
+        TAUREON_REQUIRE(transport->close());
+        TAUREON_REQUIRE(!api->input_open);
+    }
+}
+
 // A long send blocks the worker. A 64 KiB SysEx arriving meanwhile must find a queued
 // header for every piece and be delivered complete once the send returns.
 void large_input_during_a_blocking_long_send_is_complete() {
     auto api = std::make_shared<RealtimeApi>();
-    auto transport = WinmmTransportTestAccess::create(api);
     CaptureRecorder recorder;
+    auto transport = WinmmTransportTestAccess::create(api);
     transport->set_stream_event_handler(
         [&](const MidiStreamEvent& event) { recorder.consume(event); });
+    Result<void> sent = Result<void>::success();
+    std::thread sender;
+    AtExit cleanup{[&] {
+        api->defer_long_completions(false);
+        api->complete_pending_long();
+        if (sender.joinable()) sender.join();
+        static_cast<void>(transport->close());
+    }};
     const auto endpoints = transport->enumerate();
     TAUREON_REQUIRE(endpoints);
     TAUREON_REQUIRE(transport->open(both_routes(endpoints.value())));
 
     api->defer_long_completions(true);
-    Result<void> sent = Result<void>::success();
-    std::thread sender([&] {
+    sender = std::thread([&] {
         sent = transport->send(
             {MidiBackend::winmm, Midi1NativeMessage{sysex_of(4096)}, std::nullopt});
     });
@@ -968,25 +1121,60 @@ void large_input_during_a_blocking_long_send_is_complete() {
     TAUREON_REQUIRE(transport->close());
 }
 
+// The same with a single header: it has to be back with the driver before the next
+// piece arrives, which only works if requeueing does not wait for the worker.
+void a_single_header_pool_still_receives_during_a_blocking_send() {
+    auto api = std::make_shared<RealtimeApi>();
+    api->pool.buffer_count = 1;
+    api->pool.buffer_bytes = 4096;
+    CaptureRecorder recorder;
+    auto transport = WinmmTransportTestAccess::create(api);
+    transport->set_stream_event_handler(
+        [&](const MidiStreamEvent& event) { recorder.consume(event); });
+    Result<void> sent = Result<void>::success();
+    std::thread sender;
+    AtExit cleanup{[&] {
+        api->defer_long_completions(false);
+        api->complete_pending_long();
+        if (sender.joinable()) sender.join();
+        static_cast<void>(transport->close());
+    }};
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open(both_routes(endpoints.value())));
+
+    api->defer_long_completions(true);
+    sender = std::thread([&] {
+        sent = transport->send(
+            {MidiBackend::winmm, Midi1NativeMessage{sysex_of(64)}, std::nullopt});
+    });
+    TAUREON_REQUIRE(api->wait_until_long_is_pending());
+    const auto incoming = patterned_sysex(8 * 4096);
+    emit_in_pieces(*api, incoming, 4096, 1);
+    api->complete_pending_long();
+    sender.join();
+    TAUREON_REQUIRE(sent);
+    TAUREON_REQUIRE(recorder.wait_for_frames(1));
+    TAUREON_REQUIRE(recorder.frames().front().bytes == incoming);
+    TAUREON_REQUIRE(recorder.losses().empty());
+    TAUREON_REQUIRE(transport->close());
+}
+
 // A handler that does not return blocks the worker too. Far more data than the pool
 // holds must still be taken from the driver and arrive in order afterwards.
 void input_keeps_flowing_behind_a_blocked_handler() {
     auto api = std::make_shared<RealtimeApi>();
-    auto transport = WinmmTransportTestAccess::create(api);
     CaptureRecorder recorder;
-    std::mutex gate_mutex;
-    std::condition_variable gate_changed;
-    bool handler_entered = false;
-    bool release_handler = false;
+    HandlerGate gate;
+    auto transport = WinmmTransportTestAccess::create(api);
     transport->set_stream_event_handler([&](const MidiStreamEvent& event) {
-        {
-            std::unique_lock lock(gate_mutex);
-            handler_entered = true;
-            gate_changed.notify_all();
-            gate_changed.wait(lock, [&] { return release_handler; });
-        }
+        gate.pass();
         recorder.consume(event);
     });
+    AtExit cleanup{[&] {
+        gate.release();
+        static_cast<void>(transport->close());
+    }};
     const auto endpoints = transport->enumerate();
     TAUREON_REQUIRE(endpoints);
     TAUREON_REQUIRE(transport->open({endpoints.value()[0].identity, std::nullopt}));
@@ -994,17 +1182,9 @@ void input_keeps_flowing_behind_a_blocked_handler() {
     // 40 pieces of 16 KiB: two and a half times the whole pool.
     const auto incoming = patterned_sysex(40 * 16384);
     api->emit_long({incoming.begin(), incoming.begin() + 16384});
-    {
-        std::unique_lock lock(gate_mutex);
-        TAUREON_REQUIRE(gate_changed.wait_for(lock, std::chrono::seconds(2),
-                                              [&] { return handler_entered; }));
-    }
+    TAUREON_REQUIRE(gate.wait_until_entered());
     emit_in_pieces(*api, {incoming.begin() + 16384, incoming.end()}, 16384, 16);
-    {
-        std::scoped_lock lock(gate_mutex);
-        release_handler = true;
-    }
-    gate_changed.notify_all();
+    gate.release();
 
     TAUREON_REQUIRE(recorder.wait_for_frames(1));
     const auto frames = recorder.frames();
@@ -1020,38 +1200,26 @@ void input_keeps_flowing_behind_a_blocked_handler() {
 void backlog_beyond_the_limit_is_dropped_with_a_loss_marker() {
     auto api = std::make_shared<RealtimeApi>();
     api->pool.backlog_bytes = 8192;
-    auto transport = WinmmTransportTestAccess::create(api);
     CaptureRecorder recorder;
-    std::mutex gate_mutex;
-    std::condition_variable gate_changed;
-    bool handler_entered = false;
-    bool release_handler = false;
+    HandlerGate gate;
+    auto transport = WinmmTransportTestAccess::create(api);
     transport->set_stream_event_handler([&](const MidiStreamEvent& event) {
-        {
-            std::unique_lock lock(gate_mutex);
-            handler_entered = true;
-            gate_changed.notify_all();
-            gate_changed.wait(lock, [&] { return release_handler; });
-        }
+        gate.pass();
         recorder.consume(event);
     });
+    AtExit cleanup{[&] {
+        gate.release();
+        static_cast<void>(transport->close());
+    }};
     const auto endpoints = transport->enumerate();
     TAUREON_REQUIRE(endpoints);
     TAUREON_REQUIRE(transport->open({endpoints.value()[0].identity, std::nullopt}));
 
     api->emit_short(0x000000FEu, 1); // active sensing parks the worker in the handler
-    {
-        std::unique_lock lock(gate_mutex);
-        TAUREON_REQUIRE(gate_changed.wait_for(lock, std::chrono::seconds(2),
-                                              [&] { return handler_entered; }));
-    }
+    TAUREON_REQUIRE(gate.wait_until_entered());
     const auto incoming = patterned_sysex(3 * 4096);
     emit_in_pieces(*api, incoming, 4096, 16); // the third piece exceeds 8192 queued bytes
-    {
-        std::scoped_lock lock(gate_mutex);
-        release_handler = true;
-    }
-    gate_changed.notify_all();
+    gate.release();
 
     TAUREON_REQUIRE(recorder.wait_for_losses(1));
     const auto losses = recorder.losses();
@@ -1065,6 +1233,250 @@ void backlog_beyond_the_limit_is_dropped_with_a_loss_marker() {
     TAUREON_REQUIRE(frames.size() == 1);
     TAUREON_REQUIRE(frames.front().status == taureon::sysex::SysExFrameStatus::malformed);
     TAUREON_REQUIRE(frames.front().affected_by_data_loss);
+}
+
+// MIM_LONGERROR carries no deliverable bytes. It must not use up the backlog and push
+// out the valid data that follows it.
+void long_errors_do_not_consume_the_backlog() {
+    auto api = std::make_shared<RealtimeApi>();
+    api->pool.backlog_bytes = 8192;
+    CaptureRecorder recorder;
+    HandlerGate gate;
+    auto transport = WinmmTransportTestAccess::create(api);
+    transport->set_stream_event_handler([&](const MidiStreamEvent& event) {
+        gate.pass();
+        recorder.consume(event);
+    });
+    AtExit cleanup{[&] {
+        gate.release();
+        static_cast<void>(transport->close());
+    }};
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open({endpoints.value()[0].identity, std::nullopt}));
+
+    api->emit_short(0x000000FEu, 1);
+    TAUREON_REQUIRE(gate.wait_until_entered());
+    for (int index = 0; index < 3; ++index) {
+        api->emit_long(std::vector<std::uint8_t>(4096, 0x41), MIM_LONGERROR);
+        TAUREON_REQUIRE(wait_for_pool(*api, 16));
+    }
+    api->emit_long({0xF0, 0x7D, 0xF7});
+    gate.release();
+
+    TAUREON_REQUIRE(recorder.wait_for_losses(3));
+    TAUREON_REQUIRE(recorder.wait_for_frames(1));
+    const auto losses = recorder.losses();
+    TAUREON_REQUIRE(losses.size() == 3);
+    TAUREON_REQUIRE(std::all_of(losses.begin(), losses.end(), [](const auto& loss) {
+        return loss.reason == MidiDataLossReason::native_long_error;
+    }));
+    TAUREON_REQUIRE(recorder.frames().front().bytes ==
+                    std::vector<std::uint8_t>({0xF0, 0x7D, 0xF7}));
+    TAUREON_REQUIRE(transport->close());
+}
+
+struct OrderedEvent {
+    std::uint64_t sequence{};
+    bool loss{};
+    std::uint64_t timestamp{};
+    MidiDataLossReason reason{};
+};
+
+class OrderRecorder {
+public:
+    void consume(const MidiStreamEvent& event) {
+        OrderedEvent entry;
+        entry.sequence = event.sequence;
+        if (const auto* loss = std::get_if<MidiDataLossEvent>(&event.payload)) {
+            entry.loss = true;
+            entry.reason = loss->reason;
+        } else {
+            entry.timestamp = std::get<NativeMidiMessage>(event.payload).timestamp->native_value;
+        }
+        {
+            std::scoped_lock lock(mutex_);
+            events_.push_back(entry);
+        }
+        changed_.notify_all();
+    }
+    bool wait_for(const std::size_t count) {
+        std::unique_lock lock(mutex_);
+        return changed_.wait_for(lock, std::chrono::seconds(10),
+                                 [&] { return events_.size() >= count; });
+    }
+    std::vector<OrderedEvent> events() const {
+        std::scoped_lock lock(mutex_);
+        return events_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::condition_variable changed_;
+    std::vector<OrderedEvent> events_;
+};
+
+// The receiver is held inside midiInAddBuffer for the first long buffer while a short
+// message and a second long buffer arrive. Arrival order is fixed before that work, so
+// the stream stays 10, requeue loss, 20, 30 and the loss stays next to its data.
+void events_keep_arrival_order_while_a_requeue_is_in_progress() {
+    auto api = std::make_shared<RealtimeApi>();
+    OrderRecorder order;
+    auto transport = WinmmTransportTestAccess::create(api);
+    transport->set_stream_event_handler(
+        [&](const MidiStreamEvent& event) { order.consume(event); });
+    AtExit cleanup{[&] {
+        api->release_blocked_input_requeue();
+        static_cast<void>(transport->close());
+    }};
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open({endpoints.value()[0].identity, std::nullopt}));
+
+    api->block_one_input_requeue();
+    api->fail_one_input_requeue();
+    api->emit_long({0xF0, 0x01}, MIM_LONGDATA, 10);
+    TAUREON_REQUIRE(api->wait_until_input_requeue_is_blocked());
+    api->emit_short(0x000000F8u, 20);
+    api->emit_long({0x02, 0xF7}, MIM_LONGDATA, 30);
+    api->release_blocked_input_requeue();
+
+    TAUREON_REQUIRE(order.wait_for(4));
+    const auto events = order.events();
+    TAUREON_REQUIRE(events.size() == 4);
+    TAUREON_REQUIRE(!events[0].loss && events[0].timestamp == 10);
+    TAUREON_REQUIRE(events[1].loss &&
+                    events[1].reason == MidiDataLossReason::input_requeue_failure);
+    TAUREON_REQUIRE(!events[2].loss && events[2].timestamp == 20);
+    TAUREON_REQUIRE(!events[3].loss && events[3].timestamp == 30);
+    for (std::size_t index = 1; index < events.size(); ++index) {
+        TAUREON_REQUIRE(events[index].sequence == events[index - 1].sequence + 1);
+    }
+    TAUREON_REQUIRE(wait_for_pool(*api, 15)); // the header whose requeue failed stays out
+    TAUREON_REQUIRE(transport->close());
+}
+
+// Two driver threads call back at the same time. Each thread's messages keep their
+// order and the stream is numbered without gaps in delivery order.
+void overlapping_callback_threads_keep_per_source_order() {
+    auto api = std::make_shared<RealtimeApi>();
+    OrderRecorder order;
+    auto transport = WinmmTransportTestAccess::create(api);
+    transport->set_stream_event_handler(
+        [&](const MidiStreamEvent& event) { order.consume(event); });
+    std::thread first;
+    std::thread second;
+    AtExit cleanup{[&] {
+        if (first.joinable()) first.join();
+        if (second.joinable()) second.join();
+        static_cast<void>(transport->close());
+    }};
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open({endpoints.value()[0].identity, std::nullopt}));
+
+    constexpr DWORD per_thread = 400;
+    first = std::thread([&] {
+        for (DWORD index = 0; index < per_thread; ++index) api->emit_short(0xF8u, index * 2);
+    });
+    second = std::thread([&] {
+        for (DWORD index = 0; index < per_thread; ++index) api->emit_short(0xF8u, index * 2 + 1);
+    });
+    first.join();
+    second.join();
+    TAUREON_REQUIRE(order.wait_for(2 * per_thread));
+    const auto events = order.events();
+    TAUREON_REQUIRE(events.size() == 2 * per_thread);
+    std::uint64_t next_even = 0;
+    std::uint64_t next_odd = 1;
+    for (std::size_t index = 0; index < events.size(); ++index) {
+        TAUREON_REQUIRE(!events[index].loss);
+        if (index != 0) TAUREON_REQUIRE(events[index].sequence == events[index - 1].sequence + 1);
+        auto& expected = events[index].timestamp % 2 == 0 ? next_even : next_odd;
+        TAUREON_REQUIRE(events[index].timestamp == expected);
+        expected += 2;
+    }
+    TAUREON_REQUIRE(transport->close());
+}
+
+// The receiver cannot copy one piece of a frame. The header still goes back to the
+// driver and the stream carries an ordered loss, so the shortened frame is not
+// reported as complete.
+void a_failed_copy_becomes_an_ordered_loss_and_the_header_is_requeued() {
+    auto api = std::make_shared<RealtimeApi>();
+    CaptureRecorder recorder;
+    auto transport = WinmmTransportTestAccess::create(api);
+    transport->set_stream_event_handler(
+        [&](const MidiStreamEvent& event) { recorder.consume(event); });
+    AtExit cleanup{[&] {
+        fail_allocation_of_size.store(0);
+        static_cast<void>(transport->close());
+    }};
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open({endpoints.value()[0].identity, std::nullopt}));
+
+    const std::vector<std::uint8_t> middle(3001, 0x22);
+    api->emit_long({0xF0, 0x7D, 0x01});
+    TAUREON_REQUIRE(recorder.wait_for_events(1));
+    fail_allocation_of_size.store(middle.size());
+    api->emit_long(middle);
+    TAUREON_REQUIRE(recorder.wait_for_losses(1));
+    TAUREON_REQUIRE(fail_allocation_of_size.load() == 0);
+    TAUREON_REQUIRE(wait_for_pool(*api, 16));
+    api->emit_long({0x33, 0xF7});
+    TAUREON_REQUIRE(recorder.wait_for_frames(1));
+
+    const auto losses = recorder.losses();
+    TAUREON_REQUIRE(losses.size() == 1);
+    TAUREON_REQUIRE(losses.front().reason == MidiDataLossReason::backend_reported_loss);
+    TAUREON_REQUIRE(losses.front().affects_sysex);
+    const auto frames = recorder.frames();
+    TAUREON_REQUIRE(frames.size() == 1);
+    TAUREON_REQUIRE(frames.front().status == taureon::sysex::SysExFrameStatus::malformed);
+    TAUREON_REQUIRE(frames.front().affected_by_data_loss);
+    TAUREON_REQUIRE(transport->diagnostics().dropped_events == 1);
+    TAUREON_REQUIRE(transport->close());
+}
+
+// A driver thread reports the last header only after midiInReset has returned. close()
+// must wait for it and deliver the loss for its discarded bytes before it ends.
+void close_waits_for_a_header_returned_late_by_another_thread() {
+    auto api = std::make_shared<RealtimeApi>();
+    api->defer_last_reset_header = true;
+    CaptureRecorder recorder;
+    auto transport = WinmmTransportTestAccess::create(api);
+    transport->set_stream_event_handler(
+        [&](const MidiStreamEvent& event) { recorder.consume(event); });
+    Result<void> closed = Result<void>::success();
+    std::thread closer;
+    AtExit cleanup{[&] {
+        api->return_deferred_reset_header();
+        if (closer.joinable()) closer.join();
+        static_cast<void>(transport->close());
+    }};
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open({endpoints.value()[0].identity, std::nullopt}));
+
+    closer = std::thread([&] { closed = transport->close(); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!api->has_deferred_reset_header()) {
+        TAUREON_REQUIRE(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    // The other 15 headers are back; close() is waiting for this one.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    TAUREON_REQUIRE(api->input_open);
+    api->return_deferred_reset_header();
+    closer.join();
+
+    TAUREON_REQUIRE(closed);
+    TAUREON_REQUIRE(!api->input_open);
+    const auto losses = recorder.losses();
+    TAUREON_REQUIRE(losses.size() == 1);
+    TAUREON_REQUIRE(losses.front().reason == MidiDataLossReason::shutdown_discarded_data);
+    TAUREON_REQUIRE(transport->state() == TransportState::closed);
 }
 
 } // namespace
@@ -1083,8 +1495,15 @@ int main() {
         timeout_with_failed_unprepare_keeps_the_header_for_retry();
         din_speed_32_kib_send_completes_with_default_timing();
         input_pool_has_the_documented_default_size();
+        invalid_input_pool_is_rejected_before_any_header_is_prepared();
         large_input_during_a_blocking_long_send_is_complete();
+        a_single_header_pool_still_receives_during_a_blocking_send();
         input_keeps_flowing_behind_a_blocked_handler();
         backlog_beyond_the_limit_is_dropped_with_a_loss_marker();
+        long_errors_do_not_consume_the_backlog();
+        events_keep_arrival_order_while_a_requeue_is_in_progress();
+        overlapping_callback_threads_keep_per_source_order();
+        a_failed_copy_becomes_an_ordered_loss_and_the_header_is_requeued();
+        close_waits_for_a_header_returned_late_by_another_thread();
     });
 }

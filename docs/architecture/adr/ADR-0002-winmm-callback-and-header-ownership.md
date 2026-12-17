@@ -69,6 +69,41 @@ failure quarantine prevents use-after-free even if a driver calls back after the
   loopback with stable handles, zero dropped callback events, and zero callbacks after acceptance closed.
 - Stage 1 byte-integrity evidence remains an isolated opt-in regression and is not linked into production.
 
+## Amendment 2026-12-17 – input receiver thread (issue 32)
+
+**Owner:** Claude Code (implementation), independent review by Codex in PR 41.
+
+The decision above let one worker deliver data, run commands and requeue input headers. That worker is
+busy for the whole of a long `send()` and inside every application handler. With two 4096-byte headers the
+driver ran out of buffers after about 2.6 s at MIDI DIN speed, and WinMM discards incoming SysEx without an
+error while no header is queued. The audit in issue 29 (finding P2-1) reproduced this with a fake driver.
+
+Amended decision:
+
+- The native callback still performs only bounded event capture and still calls neither `midiInAddBuffer`
+  nor application code. It now records plain data in a preallocated ring under one lock; that lock also
+  fixes arrival order. It allocates nothing. A slot is reserved for every header the driver can hold, so a
+  header completion is never dropped in favour of short messages; runs of dropped short messages leave one
+  ordered marker.
+- A dedicated receiver thread, not the worker, reads the ring in order. For a header completion it copies
+  the bytes, hands the header back with `midiInAddBuffer` and publishes the ordered stream to the worker.
+  The header goes back even when the copy fails; whatever cannot be delivered becomes an ordered loss.
+- The worker alone runs handlers and commands, as before.
+- `close()` stops requeueing under the lock the receiver holds around `midiInAddBuffer`, then stops and
+  resets the device, then waits until every header has been returned **and** the receiver has published
+  what it carried, and delivers that before handlers are disabled.
+- The pool is 16 headers of 16 KiB. Long data waiting for the worker is bounded (16 MiB).
+
+Requeueing inside the native callback (alternative 1 above) was implemented first in PR 41 and withdrawn
+after review: the general `MidiInProc` contract does not rule out a synchronous callback from
+`midiInAddBuffer`, and work before the order was fixed let callbacks overtake each other.
+
+Validity: established with an injected fake driver, including callbacks on other threads, a requeue held
+inside `midiInAddBuffer`, a failed copy and a header returned after `midiInReset` came back. Behaviour of
+real drivers, in particular whether `midiInAddBuffer` may be called from a thread other than the callback
+thread while input is running on every driver, is not validated and stays with the owner hardware test
+(issue 38).
+
 ## Supersedes / superseded by
 
 - None

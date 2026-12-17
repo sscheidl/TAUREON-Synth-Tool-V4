@@ -16,14 +16,15 @@ All notable TAUREON V4 changes will be documented here.
   driver still holds that message's header, later long sends fail at once; they work
   again after a late completion or after the port is reopened. Covered by fake-driver
   tests; not validated on MIDI hardware.
-- WinMM: incoming SysEx no longer depends on the transport worker being free. Input
-  buffers are copied and handed back to the driver in the native callback, and the pool
-  grew from 2 x 4096 bytes to 16 x 16 KiB, so a blocking long send or a slow handler no
-  longer leaves the driver without a buffer (WinMM discards SysEx silently in that
-  case). Data is delivered in order once the worker is free. Received long data waiting
-  for the worker is limited to 16 MiB; beyond that it is dropped with an ordered
-  `queue_overflow` loss marker. Covered by fake-driver tests; not validated on MIDI
-  hardware.
+- WinMM: incoming SysEx no longer depends on the transport worker being free. A
+  separate receiver thread copies each input buffer and hands it back to the driver,
+  and the pool grew from 2 x 4096 bytes to 16 x 16 KiB, so a blocking long send or a
+  slow handler no longer leaves the driver without a buffer (WinMM discards SysEx
+  silently in that case). The native callback itself still calls no WinMM function.
+  Events keep their arrival order and are delivered once the worker is free. Received
+  long data waiting for the worker is limited to 16 MiB; beyond that, and when a buffer
+  cannot be copied, the stream carries an ordered loss marker. Covered by fake-driver
+  tests; not validated on MIDI hardware.
 
 ### Diagnostics
 
