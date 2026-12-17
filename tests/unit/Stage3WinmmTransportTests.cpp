@@ -203,6 +203,13 @@ public:
         return MMSYSERR_NOERROR;
     }
 
+    WinmmInputPool input_pool() const noexcept override { return pool; }
+
+    std::size_t submitted_input_count() {
+        std::scoped_lock lock(input_mutex);
+        return submitted_headers.size();
+    }
+
     WinmmLongSendTiming long_send_timing() const noexcept override {
         return {long_send_base, long_send_per_byte};
     }
@@ -305,6 +312,7 @@ public:
     bool fail_short_send{};
     bool fail_long_send{};
     bool fail_output_reset{};
+    WinmmInputPool pool{};
     bool reset_returns_pending_long{true};
     std::chrono::milliseconds long_send_base{5000};
     std::chrono::microseconds long_send_per_byte{640};
@@ -880,6 +888,185 @@ void din_speed_32_kib_send_completes_with_default_timing() {
     TAUREON_REQUIRE(transport->close());
 }
 
+std::vector<std::uint8_t> patterned_sysex(const std::size_t size) {
+    std::vector<std::uint8_t> bytes(size);
+    bytes.front() = 0xF0;
+    bytes.back() = 0xF7;
+    for (std::size_t index = 1; index + 1 < size; ++index) {
+        bytes[index] = static_cast<std::uint8_t>((index * 13) & 0x7F);
+    }
+    return bytes;
+}
+
+// Feeds one SysEx to the transport in driver-sized pieces and checks after every piece
+// that the driver still holds the whole pool: a returned header is back in the queue
+// by the time the native callback returns.
+void emit_in_pieces(RealtimeApi& api, const std::vector<std::uint8_t>& sysex,
+                    const std::size_t piece, const std::size_t pool_count) {
+    for (std::size_t offset = 0; offset < sysex.size(); offset += piece) {
+        const auto count = (std::min)(piece, sysex.size() - offset);
+        api.emit_long({sysex.begin() + static_cast<std::ptrdiff_t>(offset),
+                       sysex.begin() + static_cast<std::ptrdiff_t>(offset + count)});
+        TAUREON_REQUIRE(api.submitted_input_count() == pool_count);
+    }
+}
+
+// Issue #32: the input pool and its independence from the worker.
+void input_pool_has_the_documented_default_size() {
+    auto api = std::make_shared<RealtimeApi>();
+    auto transport = WinmmTransportTestAccess::create(api);
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open({endpoints.value()[0].identity, std::nullopt}));
+    {
+        std::scoped_lock lock(api->input_mutex);
+        TAUREON_REQUIRE(api->submitted_headers.size() == 16);
+        for (const auto* header : api->submitted_headers) {
+            TAUREON_REQUIRE(header->dwBufferLength == 16384);
+        }
+    }
+    TAUREON_REQUIRE(transport->close());
+    TAUREON_REQUIRE(api->submitted_input_count() == 0);
+}
+
+// A long send blocks the worker. A 64 KiB SysEx arriving meanwhile must find a queued
+// header for every piece and be delivered complete once the send returns.
+void large_input_during_a_blocking_long_send_is_complete() {
+    auto api = std::make_shared<RealtimeApi>();
+    auto transport = WinmmTransportTestAccess::create(api);
+    CaptureRecorder recorder;
+    transport->set_stream_event_handler(
+        [&](const MidiStreamEvent& event) { recorder.consume(event); });
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open(both_routes(endpoints.value())));
+
+    api->defer_long_completions(true);
+    Result<void> sent = Result<void>::success();
+    std::thread sender([&] {
+        sent = transport->send(
+            {MidiBackend::winmm, Midi1NativeMessage{sysex_of(4096)}, std::nullopt});
+    });
+    TAUREON_REQUIRE(api->wait_until_long_is_pending());
+
+    const auto incoming = patterned_sysex(64 * 1024);
+    emit_in_pieces(*api, incoming, 4096, 16);
+    // The worker is still inside send(): nothing was delivered yet, nothing was lost.
+    TAUREON_REQUIRE(recorder.frames().empty());
+    TAUREON_REQUIRE(transport->diagnostics().dropped_events == 0);
+
+    api->complete_pending_long();
+    sender.join();
+    TAUREON_REQUIRE(sent);
+    TAUREON_REQUIRE(recorder.wait_for_frames(1));
+    const auto frames = recorder.frames();
+    TAUREON_REQUIRE(frames.size() == 1);
+    TAUREON_REQUIRE(frames.front().status == taureon::sysex::SysExFrameStatus::complete);
+    TAUREON_REQUIRE(frames.front().bytes == incoming);
+    TAUREON_REQUIRE(recorder.losses().empty());
+    TAUREON_REQUIRE(transport->diagnostics().dropped_events == 0);
+    TAUREON_REQUIRE(transport->close());
+}
+
+// A handler that does not return blocks the worker too. Far more data than the pool
+// holds must still be taken from the driver and arrive in order afterwards.
+void input_keeps_flowing_behind_a_blocked_handler() {
+    auto api = std::make_shared<RealtimeApi>();
+    auto transport = WinmmTransportTestAccess::create(api);
+    CaptureRecorder recorder;
+    std::mutex gate_mutex;
+    std::condition_variable gate_changed;
+    bool handler_entered = false;
+    bool release_handler = false;
+    transport->set_stream_event_handler([&](const MidiStreamEvent& event) {
+        {
+            std::unique_lock lock(gate_mutex);
+            handler_entered = true;
+            gate_changed.notify_all();
+            gate_changed.wait(lock, [&] { return release_handler; });
+        }
+        recorder.consume(event);
+    });
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open({endpoints.value()[0].identity, std::nullopt}));
+
+    // 40 pieces of 16 KiB: two and a half times the whole pool.
+    const auto incoming = patterned_sysex(40 * 16384);
+    api->emit_long({incoming.begin(), incoming.begin() + 16384});
+    {
+        std::unique_lock lock(gate_mutex);
+        TAUREON_REQUIRE(gate_changed.wait_for(lock, std::chrono::seconds(2),
+                                              [&] { return handler_entered; }));
+    }
+    emit_in_pieces(*api, {incoming.begin() + 16384, incoming.end()}, 16384, 16);
+    {
+        std::scoped_lock lock(gate_mutex);
+        release_handler = true;
+    }
+    gate_changed.notify_all();
+
+    TAUREON_REQUIRE(recorder.wait_for_frames(1));
+    const auto frames = recorder.frames();
+    TAUREON_REQUIRE(frames.size() == 1);
+    TAUREON_REQUIRE(frames.front().status == taureon::sysex::SysExFrameStatus::complete);
+    TAUREON_REQUIRE(frames.front().bytes == incoming);
+    TAUREON_REQUIRE(recorder.losses().empty());
+    TAUREON_REQUIRE(transport->close());
+}
+
+// The backlog behind a stalled worker is bounded. Data beyond the limit is dropped with
+// an ordered loss marker, so the affected frame is not reported as complete.
+void backlog_beyond_the_limit_is_dropped_with_a_loss_marker() {
+    auto api = std::make_shared<RealtimeApi>();
+    api->pool.backlog_bytes = 8192;
+    auto transport = WinmmTransportTestAccess::create(api);
+    CaptureRecorder recorder;
+    std::mutex gate_mutex;
+    std::condition_variable gate_changed;
+    bool handler_entered = false;
+    bool release_handler = false;
+    transport->set_stream_event_handler([&](const MidiStreamEvent& event) {
+        {
+            std::unique_lock lock(gate_mutex);
+            handler_entered = true;
+            gate_changed.notify_all();
+            gate_changed.wait(lock, [&] { return release_handler; });
+        }
+        recorder.consume(event);
+    });
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open({endpoints.value()[0].identity, std::nullopt}));
+
+    api->emit_short(0x000000FEu, 1); // active sensing parks the worker in the handler
+    {
+        std::unique_lock lock(gate_mutex);
+        TAUREON_REQUIRE(gate_changed.wait_for(lock, std::chrono::seconds(2),
+                                              [&] { return handler_entered; }));
+    }
+    const auto incoming = patterned_sysex(3 * 4096);
+    emit_in_pieces(*api, incoming, 4096, 16); // the third piece exceeds 8192 queued bytes
+    {
+        std::scoped_lock lock(gate_mutex);
+        release_handler = true;
+    }
+    gate_changed.notify_all();
+
+    TAUREON_REQUIRE(recorder.wait_for_losses(1));
+    const auto losses = recorder.losses();
+    TAUREON_REQUIRE(losses.size() == 1);
+    TAUREON_REQUIRE(losses.front().reason == MidiDataLossReason::queue_overflow);
+    TAUREON_REQUIRE(losses.front().affects_sysex);
+    TAUREON_REQUIRE(transport->diagnostics().dropped_events == 1);
+    TAUREON_REQUIRE(transport->close());
+    recorder.finish();
+    const auto frames = recorder.frames();
+    TAUREON_REQUIRE(frames.size() == 1);
+    TAUREON_REQUIRE(frames.front().status == taureon::sysex::SysExFrameStatus::malformed);
+    TAUREON_REQUIRE(frames.front().affected_by_data_loss);
+}
+
 } // namespace
 
 int main() {
@@ -895,5 +1082,9 @@ int main() {
         reset_without_returned_header_is_a_timeout_and_keeps_the_header();
         timeout_with_failed_unprepare_keeps_the_header_for_retry();
         din_speed_32_kib_send_completes_with_default_timing();
+        input_pool_has_the_documented_default_size();
+        large_input_during_a_blocking_long_send_is_complete();
+        input_keeps_flowing_behind_a_blocked_handler();
+        backlog_beyond_the_limit_is_dropped_with_a_loss_marker();
     });
 }

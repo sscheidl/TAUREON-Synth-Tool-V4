@@ -155,9 +155,11 @@ touching the destroyed transport. A WinMM long (SysEx) send returns success only
 driver reports the message finished; the wait is 5 s plus 640 µs per byte, a reserve
 without hardware measurement. On expiry an abort is requested and `send()` fails with
 `timeout` — the device may hold a partial message. `send()` blocks its caller for that
-whole time, and the transport does not requeue its two 4096-byte input buffers until the
-send returns: about 2.6 s of incoming SysEx at MIDI DIN speed. Do not run a large WinMM
-send while the device is sending a large dump; this limit is tracked in issue 32. If long-message submission and its immediate
+whole time. WinMM input does not wait for it: each input buffer is copied and returned to
+the driver in the native callback, from a pool of 16 buffers of 16 KiB, so SysEx that
+arrives during a long send or behind a slow handler is kept and delivered in order
+afterwards. Up to 16 MiB of such data may wait; beyond that it is dropped with a
+`queue_overflow` loss marker. Handlers still run only on the worker, one at a time. If long-message submission and its immediate
 unprepare both fail, the prepared output header likewise remains transport-owned
 for retry during `close()` rather than being destroyed. The owner still serializes
 control methods and destruction.

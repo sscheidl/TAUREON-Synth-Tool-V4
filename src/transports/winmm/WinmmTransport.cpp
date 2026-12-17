@@ -120,12 +120,24 @@ struct WinmmTransport::Impl {
         DWORD_PTR timestamp{};
         bool accepted_for_delivery{};
         MidiDataLossEvent loss;
+        // Long-message bytes, copied out in the native callback so that the header can
+        // go straight back to the driver.
+        std::vector<std::uint8_t> bytes;
     };
 
     WinmmTransportApiPtr native_api;
     HMIDIIN input_handle{};
     HMIDIOUT output_handle{};
+    // Input headers are returned and requeued in the native callback, on the driver's
+    // thread, so a blocking send or a slow handler on the worker cannot leave the driver
+    // without a buffer. input_mutex guards input_buffers and the headers' state, and is
+    // what close() takes to stop requeueing before it resets the device. It is never
+    // held together with queue_mutex and never across a handler.
+    std::mutex input_mutex;
     std::vector<std::unique_ptr<WinmmInputBuffer>> input_buffers;
+    std::atomic<std::size_t> submitted_inputs{0};
+    std::atomic<std::size_t> queued_long_bytes{0};
+    std::size_t input_backlog_bytes{WinmmInputPool{}.backlog_bytes};
     std::vector<std::unique_ptr<WinmmOutputBuffer>> output_buffers;
     std::unique_ptr<CallbackContext> callback_context;
     std::atomic<bool> application_callbacks_enabled{false};
@@ -210,7 +222,7 @@ struct WinmmTransport::Impl {
             std::scoped_lock lock(queue_mutex);
             insert_callback_locked(
                 {next_stream_sequence.fetch_add(1, std::memory_order_relaxed),
-                 CallbackEvent::Kind::data_loss, 0, 0, 0, true, std::move(loss)});
+                 CallbackEvent::Kind::data_loss, 0, 0, 0, true, std::move(loss), {}});
         }
         queue_changed.notify_one();
     }
@@ -257,18 +269,56 @@ struct WinmmTransport::Impl {
         try {
             ++self->native_callbacks;
             const bool header_completion = message == MIM_LONGDATA || message == MIM_LONGERROR;
-            const bool accepted = self->accepting_callbacks.load(std::memory_order_acquire);
+            bool accepted = self->accepting_callbacks.load(std::memory_order_acquire);
             if (!accepted && !header_completion) {
                 ++self->callbacks_after_acceptance_closed;
                 return;
+            }
+            std::vector<std::uint8_t> long_bytes;
+            std::optional<MidiDataLossEvent> requeue_loss;
+            if (header_completion) {
+                // Take the bytes and hand the header straight back. WinMM drops
+                // incoming SysEx silently while no header is queued, so this must not
+                // wait for the worker. close() clears accepting_callbacks under this
+                // lock before it resets the device: no midiInAddBuffer can start after
+                // that, and none is in flight when the reset begins.
+                std::scoped_lock input_lock(self->input_mutex);
+                accepted = self->accepting_callbacks.load(std::memory_order_acquire);
+                auto* header = reinterpret_cast<MIDIHDR*>(parameter);
+                for (auto& buffer : self->input_buffers) {
+                    if (buffer->native_header() != header) continue;
+                    buffer->mark_returned();
+                    self->submitted_inputs.fetch_sub(1, std::memory_order_acq_rel);
+                    long_bytes = buffer->recorded_bytes();
+                    if (accepted) {
+                        const auto submitted = buffer->submit();
+                        if (submitted) {
+                            self->submitted_inputs.fetch_add(1, std::memory_order_acq_rel);
+                        } else {
+                            requeue_loss = MidiDataLossEvent{
+                                MidiBackend::winmm, MidiDataLossReason::input_requeue_failure,
+                                true, std::nullopt, "WinMM failed to requeue an input MIDIHDR",
+                                submitted.error().native_code};
+                        }
+                    }
+                    break;
+                }
             }
             const auto sequence =
                 self->next_stream_sequence.fetch_add(1, std::memory_order_relaxed);
             {
                 std::scoped_lock lock(self->queue_mutex);
                 constexpr std::size_t callback_capacity = 1024;
-                const bool non_droppable = header_completion || message == MIM_ERROR;
-                if (!non_droppable && self->callbacks.size() >= callback_capacity) {
+                // A header completion is always queued, with or without its bytes: close()
+                // waits on it. Short messages beyond the queue capacity, and long data
+                // beyond the backlog limit, are replaced by an ordered loss marker.
+                const bool short_overflow = !header_completion && message != MIM_ERROR &&
+                                            self->callbacks.size() >= callback_capacity;
+                const bool long_overflow =
+                    message == MIM_LONGDATA && accepted && !long_bytes.empty() &&
+                    self->queued_long_bytes.load(std::memory_order_relaxed) + long_bytes.size() >
+                        self->input_backlog_bytes;
+                if (short_overflow || long_overflow) {
                     ++self->dropped_callbacks;
                 // Coalesce only consecutive drops. A non-droppable callback (notably a returned
                 // long-input header) ends the run, so any later drop receives a new ordered marker
@@ -282,14 +332,26 @@ struct WinmmTransport::Impl {
                         self->insert_callback_locked(
                             {sequence, CallbackEvent::Kind::data_loss, 0, 0, 0, true,
                              {MidiBackend::winmm, MidiDataLossReason::queue_overflow, true,
-                              std::nullopt, "WinMM callback queue overflow", std::nullopt}});
+                              std::nullopt,
+                              long_overflow ? "WinMM long-message backlog overflow" :
+                                              "WinMM callback queue overflow",
+                              std::nullopt},
+                             {}});
                     }
-                    self->queue_changed.notify_one();
-                    return;
+                } else {
+                    self->queued_long_bytes.fetch_add(long_bytes.size(),
+                                                      std::memory_order_relaxed);
+                    self->insert_callback_locked(
+                        {sequence, CallbackEvent::Kind::native, message, parameter, timestamp,
+                         accepted, {}, std::move(long_bytes)});
                 }
-                self->insert_callback_locked(
-                    {sequence, CallbackEvent::Kind::native, message, parameter, timestamp, accepted,
-                     {}});
+                if (requeue_loss) {
+                    ++self->dropped_callbacks;
+                    self->insert_callback_locked(
+                        {self->next_stream_sequence.fetch_add(1, std::memory_order_relaxed),
+                         CallbackEvent::Kind::data_loss, 0, 0, 0, true,
+                         std::move(*requeue_loss), {}});
+                }
             }
             self->queue_changed.notify_one();
         } catch (...) {
@@ -444,33 +506,19 @@ struct WinmmTransport::Impl {
             return;
         }
         if (event.message != MIM_LONGDATA && event.message != MIM_LONGERROR) return;
-        auto* header = reinterpret_cast<MIDIHDR*>(event.parameter);
-        for (auto& buffer : input_buffers) {
-            if (buffer->native_header() != header) continue;
-            buffer->mark_returned();
-            const auto bytes = buffer->recorded_bytes();
-            if (event.message == MIM_LONGERROR) {
-                report_native_loss(event, MidiDataLossReason::native_long_error, true,
-                                   "WinMM reported invalid or incomplete long-message data");
-            } else if (event.accepted_for_delivery) {
-                deliver(event.sequence, bytes, event.timestamp);
-            } else if (!bytes.empty()) {
-                report_native_loss(event, MidiDataLossReason::shutdown_discarded_data, true,
-                                   "WinMM returned undelivered long-message bytes during shutdown");
-            }
-            if (accepting_callbacks.load(std::memory_order_acquire)) {
-                const auto submitted = buffer->submit();
-                if (!submitted) {
-                    ++dropped_callbacks;
-                    enqueue_loss({MidiBackend::winmm,
-                                  MidiDataLossReason::input_requeue_failure, true, std::nullopt,
-                                  "WinMM failed to requeue an input MIDIHDR",
-                                  submitted.error().native_code});
-                }
-            }
-            queue_changed.notify_all();
-            return;
+        // The header itself was returned and requeued in the native callback; only the
+        // copied bytes are handled here.
+        queued_long_bytes.fetch_sub(event.bytes.size(), std::memory_order_relaxed);
+        if (event.message == MIM_LONGERROR) {
+            report_native_loss(event, MidiDataLossReason::native_long_error, true,
+                               "WinMM reported invalid or incomplete long-message data");
+        } else if (event.accepted_for_delivery) {
+            deliver(event.sequence, event.bytes, event.timestamp);
+        } else if (!event.bytes.empty()) {
+            report_native_loss(event, MidiDataLossReason::shutdown_discarded_data, true,
+                               "WinMM returned undelivered long-message bytes during shutdown");
         }
+        queue_changed.notify_all();
     }
 
     void process_output_completion(MIDIHDR* header) {
@@ -552,15 +600,23 @@ struct WinmmTransport::Impl {
                 return Result<void>::failure(
                     native_error(MidiErrorCode::open_failure, "midiInOpen", result));
             }
-            for (int count = 0; count < 2; ++count) {
-                auto buffer = std::make_unique<WinmmInputBuffer>(*native_api, input_handle, 4096);
+            const auto pool = native_api->input_pool();
+            input_backlog_bytes = pool.backlog_bytes;
+            for (std::size_t count = 0; count < pool.buffer_count; ++count) {
+                auto buffer = std::make_unique<WinmmInputBuffer>(*native_api, input_handle,
+                                                                 pool.buffer_bytes);
                 auto prepared = buffer->prepare();
                 if (!prepared) {
                     static_cast<void>(close_on_worker());
                     return prepared;
                 }
-                input_buffers.push_back(std::move(buffer));
-                auto submitted = input_buffers.back()->submit();
+                Result<void> submitted = Result<void>::success();
+                {
+                    std::scoped_lock input_lock(input_mutex);
+                    input_buffers.push_back(std::move(buffer));
+                    submitted = input_buffers.back()->submit();
+                    if (submitted) submitted_inputs.fetch_add(1, std::memory_order_acq_rel);
+                }
                 if (!submitted) {
                     static_cast<void>(close_on_worker());
                     return submitted;
@@ -599,10 +655,7 @@ struct WinmmTransport::Impl {
     }
 
     bool all_input_buffers_returned() const {
-        for (const auto& buffer : input_buffers) {
-            if (buffer->submitted()) return false;
-        }
-        return true;
+        return submitted_inputs.load(std::memory_order_acquire) == 0;
     }
 
     bool all_output_buffers_returned() const {
@@ -803,7 +856,11 @@ struct WinmmTransport::Impl {
 
     Result<void> close_on_worker() {
         std::optional<MidiError> first_error;
-        accepting_callbacks.store(false, std::memory_order_release);
+        {
+            // Under input_mutex: after this no native callback requeues a header.
+            std::scoped_lock input_lock(input_mutex);
+            accepting_callbacks.store(false, std::memory_order_release);
+        }
         drain_pending_callbacks();
 
         if (input_handle) {
@@ -819,13 +876,17 @@ struct WinmmTransport::Impl {
             if (!returned && !first_error) first_error = returned.error();
             if (returned) {
                 drain_pending_callbacks();
+                std::scoped_lock input_lock(input_mutex);
                 for (auto& buffer : input_buffers) {
                     const auto result = buffer->unprepare();
                     if (!result && !first_error) first_error = result.error();
                 }
             }
             if (!first_error) {
-                input_buffers.clear();
+                {
+                    std::scoped_lock input_lock(input_mutex);
+                    input_buffers.clear();
+                }
                 const auto closed = native_api->close_input(input_handle);
                 if (closed != MMSYSERR_NOERROR) {
                     first_error = native_error(MidiErrorCode::close_failure, "midiInClose", closed);
