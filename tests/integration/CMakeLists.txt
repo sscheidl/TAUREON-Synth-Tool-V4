@@ -67,7 +67,7 @@ if(TARGET taureon_wms_transport)
         LABELS "stage3;local-midi;integration;wms;byte-integrity;large-data"
         RESOURCE_LOCK "local-midi-environment"
         SKIP_RETURN_CODE 77
-        TIMEOUT 180)
+        TIMEOUT 300)
 endif()
 
 if(TAUREON_BUILD_STAGE1_SPIKES)

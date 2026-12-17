@@ -130,7 +130,7 @@ void a_refused_chunk_stops_the_transfer() {
     const auto dump = sysex7_words(64 * 1024);
 
     std::vector<std::uint32_t> delivered;
-    const auto all = midi::wms::send_ump_in_chunks(dump, wms_limit, [&](const auto chunk) {
+    const auto all = midi::wms::send_ump_in_chunks(dump, wms_limit, true, [&](const auto chunk) {
         delivered.insert(delivered.end(), chunk.begin(), chunk.end());
         return true;
     });
@@ -141,32 +141,116 @@ void a_refused_chunk_stops_the_transfer() {
 
     // The second transmission is refused: nothing after it is offered.
     std::size_t calls = 0;
-    const auto partial = midi::wms::send_ump_in_chunks(dump, wms_limit, [&](const auto) {
+    const auto partial = midi::wms::send_ump_in_chunks(dump, wms_limit, true, [&](const auto) {
         return ++calls != 2;
     });
     TAUREON_REQUIRE(partial);
     TAUREON_REQUIRE(!partial.value().complete);
     TAUREON_REQUIRE(partial.value().accepted_words == wms_limit);
+    TAUREON_REQUIRE(partial.value().total_words == dump.size());
+    TAUREON_REQUIRE(partial.value().transmissions == 2);
     TAUREON_REQUIRE(calls == 2);
+    TAUREON_REQUIRE(midi::wms::describe_partial_send(partial.value()) ==
+                    "; 684 of 21846 words had been accepted by earlier transmissions and may "
+                    "reach the device as an incomplete message");
 
     // The first one is refused: nothing was accepted.
     calls = 0;
-    const auto none = midi::wms::send_ump_in_chunks(dump, wms_limit, [&](const auto) {
+    const auto none = midi::wms::send_ump_in_chunks(dump, wms_limit, true, [&](const auto) {
         ++calls;
         return false;
     });
     TAUREON_REQUIRE(none && !none.value().complete && none.value().accepted_words == 0);
     TAUREON_REQUIRE(calls == 1);
+    TAUREON_REQUIRE(midi::wms::describe_partial_send(none.value()) ==
+                    "; 0 of 21846 words had been accepted by earlier transmissions");
 
     // Input that cannot be split is rejected without a single send.
     calls = 0;
     const std::vector<std::uint32_t> truncated{0x30160102u};
-    const auto rejected = midi::wms::send_ump_in_chunks(truncated, wms_limit, [&](const auto) {
+    const auto rejected = midi::wms::send_ump_in_chunks(truncated, wms_limit, true, [&](const auto) {
         ++calls;
         return true;
     });
     TAUREON_REQUIRE(!rejected);
     TAUREON_REQUIRE(calls == 0);
+}
+
+// 684 words of mixed packet sizes followed by a one-word packet: the real Preview 11
+// boundary with packets of every size, not only SysEx7 pairs.
+std::vector<std::uint32_t> mixed_words_filling_the_limit() {
+    std::vector<std::uint32_t> words;
+    const std::vector<std::uint32_t> group{
+        0x20903c40u,                                         // 1 word
+        0x30160102u, 0x03040506u,                            // 2 words
+        0xb0000000u, 0x00000001u, 0x00000002u,               // 3 words
+        0x50000000u, 0x00000003u, 0x00000004u, 0x00000005u}; // 4 words
+    while (words.size() + group.size() <= wms_limit) {
+        words.insert(words.end(), group.begin(), group.end());
+    }
+    while (words.size() < wms_limit) words.push_back(0x10f80000u);
+    return words;
+}
+
+void mixed_sizes_at_the_real_limit_and_a_late_truncation() {
+    auto words = mixed_words_filling_the_limit();
+    TAUREON_REQUIRE(words.size() == wms_limit);
+    require_valid_split(words, wms_limit, 1);
+
+    words.push_back(0x10f80000u);
+    TAUREON_REQUIRE(words.size() == wms_limit + 1);
+    const auto chunks = chunk_ump_words(words, wms_limit);
+    TAUREON_REQUIRE(chunks);
+    TAUREON_REQUIRE(chunks.value().size() == 2);
+    TAUREON_REQUIRE(chunks.value()[0].size() == wms_limit);
+    TAUREON_REQUIRE(chunks.value()[1].size() == 1);
+    TAUREON_REQUIRE(chunks.value()[0].data() == words.data());
+    TAUREON_REQUIRE(chunks.value()[1].data() == words.data() + wms_limit);
+
+    // A packet cut off behind a full first transmission: nothing at all is sent.
+    words.back() = 0x30160102u;
+    std::size_t calls = 0;
+    const auto rejected = midi::wms::send_ump_in_chunks(words, wms_limit, true, [&](const auto) {
+        ++calls;
+        return true;
+    });
+    TAUREON_REQUIRE(!rejected);
+    TAUREON_REQUIRE(rejected.error().code == midi::MidiErrorCode::incomplete_data);
+    TAUREON_REQUIRE(calls == 0);
+}
+
+// A scheduled message keeps its packet order only inside one call to the service.
+void a_scheduled_message_is_never_spread_over_several_transmissions() {
+    const auto exact = sysex7_words(2 + 342 * 6);
+    std::size_t calls = 0;
+    const auto fits = midi::wms::send_ump_in_chunks(exact, wms_limit, false, [&](const auto) {
+        ++calls;
+        return true;
+    });
+    TAUREON_REQUIRE(fits && fits.value().complete);
+    TAUREON_REQUIRE(calls == 1);
+
+    // 686 words: a 684-word prefix and the final SysEx7 packet would straddle two calls.
+    const auto one_more = sysex7_words(2 + 342 * 6 + 1);
+    calls = 0;
+    const auto refused = midi::wms::send_ump_in_chunks(
+        one_more, wms_limit, false, [&](const auto) {
+            ++calls;
+            return true;
+        });
+    TAUREON_REQUIRE(!refused);
+    TAUREON_REQUIRE(refused.error().code == midi::MidiErrorCode::unsupported_capability);
+    TAUREON_REQUIRE(calls == 0);
+}
+
+void send_result_flags_are_named() {
+    using midi::wms::describe_send_results;
+    TAUREON_REQUIRE(describe_send_results(0x10010000u) == "Failed|BufferFull");
+    TAUREON_REQUIRE(describe_send_results(0x11000000u) == "Failed|TransmissionWordCountExceeded");
+    TAUREON_REQUIRE(describe_send_results(0x10040000u) ==
+                    "Failed|EndpointConnectionClosedOrInvalid");
+    TAUREON_REQUIRE(describe_send_results(0x10000001u) == "Failed|unknown flags 1");
+    TAUREON_REQUIRE(describe_send_results(0u) == "unknown flags 0");
 }
 
 } // namespace
@@ -179,5 +263,8 @@ int main() {
         mixed_packet_sizes_are_never_divided();
         unsendable_input_is_rejected_before_anything_is_sent();
         a_refused_chunk_stops_the_transfer();
+        mixed_sizes_at_the_real_limit_and_a_late_truncation();
+        a_scheduled_message_is_never_spread_over_several_transmissions();
+        send_result_flags_are_named();
     });
 }

@@ -56,25 +56,80 @@ namespace taureon::midi::wms {
 
 struct ChunkedSendOutcome {
     std::size_t accepted_words{};
+    std::size_t total_words{};
+    std::size_t transmissions{};
     bool complete{};
 };
 
 // Hands words to send_chunk one transmission at a time and stops at the first chunk it
 // refuses (returns false): sending the rest would only add to a message the device can
-// no longer complete. Input that cannot be split fails before send_chunk is called.
+// no longer complete. accepted_words counts what earlier calls took over; it does not
+// say the device received them. Input that cannot be split fails before send_chunk is
+// called. So does input that needs several transmissions when the caller cannot allow
+// that: Windows MIDI Services keeps the order of a scheduled message only within one
+// call, so a scheduled message must not be spread over several.
 template <typename SendChunk>
 [[nodiscard]] Result<ChunkedSendOutcome> send_ump_in_chunks(
     const std::span<const std::uint32_t> words, const std::size_t max_words,
-    SendChunk&& send_chunk) {
+    const bool allow_multiple_transmissions, SendChunk&& send_chunk) {
     const auto chunks = chunk_ump_words(words, max_words);
     if (!chunks) return Result<ChunkedSendOutcome>::failure(chunks.error());
+    if (chunks.value().size() > 1 && !allow_multiple_transmissions) {
+        return Result<ChunkedSendOutcome>::failure(
+            {MidiErrorCode::unsupported_capability,
+             "a scheduled WMS message of " + std::to_string(words.size()) +
+                 " words exceeds the limit of " + std::to_string(max_words) +
+                 " words per transmission; send it without a timestamp",
+             "WMS", std::nullopt});
+    }
     ChunkedSendOutcome outcome;
+    outcome.total_words = words.size();
     for (const auto chunk : chunks.value()) {
+        ++outcome.transmissions;
         if (!send_chunk(chunk)) return Result<ChunkedSendOutcome>::success(outcome);
         outcome.accepted_words += chunk.size();
     }
     outcome.complete = true;
     return Result<ChunkedSendOutcome>::success(outcome);
+}
+
+// Names the flags of a Windows.Devices.Midi2.MidiSendMessageResults value (Preview 11).
+[[nodiscard]] inline std::string describe_send_results(const std::uint32_t flags) {
+    struct Name {
+        std::uint32_t bit;
+        const char* text;
+    };
+    constexpr Name names[]{{0x80000000u, "Succeeded"},
+                           {0x10000000u, "Failed"},
+                           {0x00010000u, "BufferFull"},
+                           {0x00040000u, "EndpointConnectionClosedOrInvalid"},
+                           {0x00100000u, "InvalidMessageTypeForWordCount"},
+                           {0x00200000u, "InvalidMessageOther"},
+                           {0x00400000u, "DataIndexOutOfRange"},
+                           {0x00800000u, "TimestampOutOfRange"},
+                           {0x01000000u, "TransmissionWordCountExceeded"}};
+    std::string text;
+    std::uint32_t unnamed = flags;
+    for (const auto& name : names) {
+        if ((flags & name.bit) == 0) continue;
+        if (!text.empty()) text += '|';
+        text += name.text;
+        unnamed &= ~name.bit;
+    }
+    if (unnamed != 0 || text.empty()) {
+        if (!text.empty()) text += '|';
+        text += "unknown flags " + std::to_string(unnamed);
+    }
+    return text;
+}
+
+// Text appended to a send failure: what the API had taken over before it.
+[[nodiscard]] inline std::string describe_partial_send(const ChunkedSendOutcome& outcome) {
+    std::string text = "; " + std::to_string(outcome.accepted_words) + " of " +
+                       std::to_string(outcome.total_words) +
+                       " words had been accepted by earlier transmissions";
+    if (outcome.accepted_words != 0) text += " and may reach the device as an incomplete message";
+    return text;
 }
 
 } // namespace taureon::midi::wms

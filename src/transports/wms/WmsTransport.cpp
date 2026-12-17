@@ -559,28 +559,45 @@ struct WmsTransport::Impl {
             // The API rejects a call that carries more words than the connection
             // supports, so a long SysEx7 message is handed over in several calls, split
             // between whole packets. The limit is the connection's own and is not assumed.
+            // A scheduled message stays in one call: the service orders by arrival only
+            // within its scheduler queue, so parts that straddle the due time could be
+            // delivered out of order.
+            const bool scheduled =
+                timestamp != native::MidiClock::TimestampConstantSendImmediately();
             auto refused = native::MidiSendMessageResults{};
+            std::optional<MidiError> raised;
             const auto outcome = send_ump_in_chunks(
                 ump->words, transmit_connection.GetSupportedMaxMidiWordsPerTransmission(),
-                [&](const std::span<const std::uint32_t> chunk) {
-                    const std::vector<std::uint32_t> part(chunk.begin(), chunk.end());
-                    const auto result =
-                        transmit_connection.SendMultipleMessagesWordList(timestamp, part);
-                    if (native::MidiEndpointConnection::SendMessageSucceeded(result)) return true;
-                    refused = result;
+                !scheduled, [&](const std::span<const std::uint32_t> chunk) {
+                    try {
+                        // The parts are sent from the caller's storage: no allocation
+                        // can fail between two transmissions of one message.
+                        const auto result = transmit_connection.SendMultipleMessagesWordArray(
+                            timestamp,
+                            static_cast<std::uint32_t>(chunk.data() - ump->words.data()),
+                            static_cast<std::uint32_t>(chunk.size()), ump->words);
+                        if (native::MidiEndpointConnection::SendMessageSucceeded(result)) {
+                            return true;
+                        }
+                        refused = result;
+                    } catch (const winrt::hresult_error& error) {
+                        raised = wms_error(MidiErrorCode::native_api_error,
+                                           "WMS UMP send failed", &error);
+                    }
                     return false;
                 });
             if (!outcome) return Result<void>::failure(outcome.error());
             if (!outcome.value().complete) {
-                std::string failure = "WMS UMP send failed";
-                if (outcome.value().accepted_words != 0) {
-                    failure += " after " + std::to_string(outcome.value().accepted_words) +
-                               " of " + std::to_string(ump->words.size()) +
-                               " words were accepted; the message was sent only in part";
+                const auto progress = describe_partial_send(outcome.value());
+                if (raised) {
+                    raised->message += progress;
+                    return Result<void>::failure(std::move(*raised));
                 }
                 return Result<void>::failure(
-                    {MidiErrorCode::native_api_error, std::move(failure), "WMS",
-                     static_cast<std::int64_t>(refused)});
+                    {MidiErrorCode::native_api_error,
+                     "WMS UMP send failed: " +
+                         describe_send_results(static_cast<std::uint32_t>(refused)) + progress,
+                     "WMS", static_cast<std::int64_t>(refused)});
             }
             ++transmitted_messages;
             return Result<void>::success();
