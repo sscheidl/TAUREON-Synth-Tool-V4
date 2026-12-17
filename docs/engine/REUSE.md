@@ -162,7 +162,17 @@ native close is the WinMM callback-quiescence boundary. If WinMM refuses to clos
 a handle, destruction first detaches and drains the callback context; storage that
 the still-live driver handle may reference is retained until process exit. A late
 driver callback then observes a detached context and becomes a no-op instead of
-touching the destroyed transport. If long-message submission and its immediate
+touching the destroyed transport. A WinMM long (SysEx) send returns success only once the
+driver reports the message finished; the wait is 5 s plus 640 µs per byte, a reserve
+without hardware measurement. On expiry an abort is requested and `send()` fails with
+`timeout` — the device may hold a partial message. `send()` blocks its caller for that
+whole time. WinMM input does not wait for it: a separate receiver thread copies each
+input buffer and returns it to the driver, from a pool of 16 buffers of 16 KiB, so SysEx
+that arrives during a long send or behind a slow handler is kept and delivered in arrival
+order afterwards. Up to 16 MiB of such data may wait; beyond that, or when a buffer cannot
+be copied, the stream carries a loss marker. Handlers still run only on the worker, one at
+a time, and the native callback calls no WinMM function (ADR-0002, amendment of
+2026-12-17). If long-message submission and its immediate
 unprepare both fail, the prepared output header likewise remains transport-owned
 for retry during `close()` rather than being destroyed. The owner still serializes
 control methods and destruction.
