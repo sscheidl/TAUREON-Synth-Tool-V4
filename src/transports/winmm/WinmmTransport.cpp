@@ -659,8 +659,9 @@ struct WinmmTransport::Impl {
         lock.lock();
     }
 
-    Result<void> wait_for_output_buffers(const char* operation) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    Result<void> wait_for_output_buffers(const char* operation,
+                                         const std::chrono::milliseconds allowance) {
+        const auto deadline = std::chrono::steady_clock::now() + allowance;
         std::unique_lock lock(queue_mutex);
         while (!all_output_buffers_returned()) {
             if (!output_completions.empty()) {
@@ -674,6 +675,27 @@ struct WinmmTransport::Impl {
                      "timed out waiting for WinMM to return submitted output headers",
                      operation, std::nullopt});
             }
+        }
+        return Result<void>::success();
+    }
+
+    // A header left behind by an earlier failed long send is retried here. One the driver
+    // still holds cannot be reclaimed; waiting for it again would stall every later send.
+    Result<void> reclaim_output_buffers() {
+        {
+            std::unique_lock lock(queue_mutex);
+            while (!output_completions.empty()) drain_one_output_completion(lock);
+        }
+        while (!output_buffers.empty()) {
+            if (output_buffers.back()->submitted()) {
+                return Result<void>::failure(
+                    {MidiErrorCode::invalid_state,
+                     "WinMM still owns an earlier long message; close the port before sending",
+                     "midiOutLongMsg", std::nullopt});
+            }
+            const auto unprepared = output_buffers.back()->unprepare();
+            if (!unprepared) return unprepared;
+            output_buffers.pop_back();
         }
         return Result<void>::success();
     }
@@ -720,6 +742,8 @@ struct WinmmTransport::Impl {
                  "WinMM long messages must be complete F0...F7 SysEx frames", {}, std::nullopt});
         }
 
+        const auto reclaimed = reclaim_output_buffers();
+        if (!reclaimed) return reclaimed;
         auto buffer = std::make_unique<WinmmOutputBuffer>(*native_api, output_handle, midi1->bytes);
         const auto prepared = buffer->prepare();
         if (!prepared) return prepared;
@@ -732,12 +756,28 @@ struct WinmmTransport::Impl {
             return submitted;
         }
 
-        auto returned = wait_for_output_buffers("midiOutLongMsg");
-        if (!returned) {
-            const auto reset = native_api->reset_output(output_handle);
-            if (reset != MMSYSERR_NOERROR) return returned;
-            returned = wait_for_output_buffers("midiOutReset");
-            if (!returned) return returned;
+        const auto timing = native_api->long_send_timing();
+        const auto allowance =
+            timing.base +
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                timing.per_byte *
+                static_cast<std::chrono::microseconds::rep>(midi1->bytes.size()));
+        if (!wait_for_output_buffers("midiOutLongMsg", allowance)) {
+            // The driver did not finish in time. midiOutReset aborts the message, so the
+            // device may have received only part of it: this is never a successful send,
+            // whether or not the reset hands the header back.
+            const Result<void> timed_out = Result<void>::failure(
+                {MidiErrorCode::timeout,
+                 "WinMM did not finish the long message in time; it was aborted and may "
+                 "have been sent only in part",
+                 "midiOutLongMsg", std::nullopt});
+            if (native_api->reset_output(output_handle) != MMSYSERR_NOERROR) return timed_out;
+            if (!wait_for_output_buffers("midiOutReset", timing.base)) {
+                return timed_out;
+            }
+            // A header that cannot be unprepared stays owned for a later retry.
+            if (output_buffers.back()->unprepare()) output_buffers.pop_back();
+            return timed_out;
         }
         const auto unprepared = output_buffers.back()->unprepare();
         if (!unprepared) return unprepared;
@@ -787,7 +827,8 @@ struct WinmmTransport::Impl {
                     first_error = native_error(MidiErrorCode::close_failure, "midiOutReset", reset);
                 }
             } else {
-                const auto returned = wait_for_output_buffers("midiOutReset");
+                const auto returned =
+                    wait_for_output_buffers("midiOutReset", std::chrono::seconds(5));
                 if (!returned && !first_error) first_error = returned.error();
                 if (returned) {
                     bool all_unprepared = true;

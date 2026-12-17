@@ -2,13 +2,26 @@
 
 #include "WinmmMidiHeader.hpp"
 
+#include <chrono>
 #include <memory>
 
 namespace taureon::midi::winmm {
 
+// How long a long (SysEx) send may wait for MOM_DONE: base + per_byte * message size.
+// A driver may report completion only once the message has left at wire speed. MIDI 1.0
+// DIN carries 3125 bytes per second (320 microseconds per byte); the default allows twice
+// that on top of a fixed base, so a large bank dump is not aborted while still in transit.
+struct WinmmLongSendTiming {
+    std::chrono::milliseconds base{5000};
+    std::chrono::microseconds per_byte{640};
+};
+
 class IWinmmTransportApi : public IWinmmHeaderApi {
 public:
     ~IWinmmTransportApi() override = default;
+
+    // Queried on the transport worker for each long send. Test doubles shorten it.
+    [[nodiscard]] virtual WinmmLongSendTiming long_send_timing() const noexcept { return {}; }
 
     [[nodiscard]] virtual UINT input_device_count() const noexcept = 0;
     [[nodiscard]] virtual UINT output_device_count() const noexcept = 0;
