@@ -3,6 +3,7 @@
 #include "WinmmMidiHeader.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <memory>
 
 namespace taureon::midi::winmm {
@@ -16,12 +17,24 @@ struct WinmmLongSendTiming {
     std::chrono::microseconds per_byte{640};
 };
 
+// Long-message (SysEx) input. WinMM discards incoming SysEx without an error while no
+// buffer is queued, so the pool is sized to ride out stalls: 16 x 16 KiB is about 80 s
+// at MIDI DIN speed. backlog_bytes bounds received long data that waits for the worker
+// (for example behind a slow handler); beyond it data is dropped with a loss marker.
+struct WinmmInputPool {
+    std::size_t buffer_count{16};
+    std::size_t buffer_bytes{16384};
+    std::size_t backlog_bytes{16u * 1024u * 1024u};
+};
+
 class IWinmmTransportApi : public IWinmmHeaderApi {
 public:
     ~IWinmmTransportApi() override = default;
 
     // Queried on the transport worker for each long send. Test doubles shorten it.
     [[nodiscard]] virtual WinmmLongSendTiming long_send_timing() const noexcept { return {}; }
+    // Queried on the transport worker when an input is opened. Test doubles resize it.
+    [[nodiscard]] virtual WinmmInputPool input_pool() const noexcept { return {}; }
 
     [[nodiscard]] virtual UINT input_device_count() const noexcept = 0;
     [[nodiscard]] virtual UINT output_device_count() const noexcept = 0;

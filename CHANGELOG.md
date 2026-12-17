@@ -14,9 +14,17 @@ All notable TAUREON V4 changes will be documented here.
   transfer. When the wait expires an abort is requested and `send()` fails with
   `timeout`, because the device may have received only part of the message. While the
   driver still holds that message's header, later long sends fail at once; they work
-  again after a late completion or after the port is reopened. During a long send the
-  transport does not service its input, for longer than before with large messages
-  (see #32). Covered by fake-driver tests; not validated on MIDI hardware.
+  again after a late completion or after the port is reopened. Covered by fake-driver
+  tests; not validated on MIDI hardware.
+- WinMM: incoming SysEx no longer depends on the transport worker being free. A
+  separate receiver thread copies each input buffer and hands it back to the driver,
+  and the pool grew from 2 x 4096 bytes to 16 x 16 KiB, so a blocking long send or a
+  slow handler no longer leaves the driver without a buffer (WinMM discards SysEx
+  silently in that case). The native callback itself still calls no WinMM function.
+  Events keep their arrival order and are delivered once the worker is free. Received
+  long data waiting for the worker is limited to 16 MiB; beyond that, and when a buffer
+  cannot be copied, the stream carries an ordered loss marker. Covered by fake-driver
+  tests; not validated on MIDI hardware.
 
 ### Diagnostics
 
