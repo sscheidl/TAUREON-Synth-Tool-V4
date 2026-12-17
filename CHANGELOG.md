@@ -4,6 +4,20 @@ All notable TAUREON V4 changes will be documented here.
 
 ## [Unreleased]
 
+### MIDI engine
+
+- WinMM: a long (SysEx) message that the driver does not report as finished in time
+  is no longer counted as sent. The wait now grows with the message size (5 s plus
+  640 µs per byte, twice MIDI DIN wire time) instead of a fixed 5 s, which had cut off
+  messages above about 15 KB on a driver that completes at wire speed. The margin is a
+  technical reserve without hardware measurement and does not promise a complete
+  transfer. When the wait expires an abort is requested and `send()` fails with
+  `timeout`, because the device may have received only part of the message. While the
+  driver still holds that message's header, later long sends fail at once; they work
+  again after a late completion or after the port is reopened. During a long send the
+  transport does not service its input, for longer than before with large messages
+  (see #32). Covered by fake-driver tests; not validated on MIDI hardware.
+
 ### Diagnostics
 
 - The Diagnostics tab has a "Check MIDI engines" button. It lists WMS and WinMM
