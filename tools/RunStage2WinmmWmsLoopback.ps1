@@ -9,6 +9,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'WmsLoopbackConsole.ps1')
 
 # The In-box Preview 10 installer places midi.exe in Tools; RC4 used Tools\Console.
 $midiConsole = @(
@@ -40,11 +41,9 @@ function Remove-Loopback {
 if ($LASTEXITCODE -ne 0) { throw 'Unique Stage 2 loopback names already exist.' }
 
 try {
-    $script:association = [guid]::NewGuid().ToString('B')
     $identifier = "taureon-stage2-$([guid]::NewGuid().ToString('N'))"
-    & $midiConsole loopback create --name-a $nameA --name-b $nameB `
-        --association-id $script:association --unique-identifier $identifier
-    if ($LASTEXITCODE -ne 0) { throw 'Failed to create temporary Stage 2 WMS loopback.' }
+    $script:association = New-WmsLoopback -Console $midiConsole `
+        -NameA $nameA -NameB $nameB -UniqueIdentifier $identifier
 
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
     do {
