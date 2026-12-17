@@ -199,7 +199,7 @@ public:
         if (!output_open || handle != output_handle) return MMSYSERR_INVALHANDLE;
         if (fail_output_reset) return MMSYSERR_ERROR;
         // midiOutReset hands a pending long buffer back as done although it was aborted.
-        complete_pending_long();
+        if (reset_returns_pending_long) complete_pending_long();
         return MMSYSERR_NOERROR;
     }
 
@@ -305,6 +305,7 @@ public:
     bool fail_short_send{};
     bool fail_long_send{};
     bool fail_output_reset{};
+    bool reset_returns_pending_long{true};
     std::chrono::milliseconds long_send_base{5000};
     std::chrono::microseconds long_send_per_byte{640};
     std::mutex pending_long_mutex;
@@ -762,18 +763,121 @@ void unreturned_long_header_fails_later_sends_fast_until_close() {
     TAUREON_REQUIRE(!first);
     TAUREON_REQUIRE(first.error().code == MidiErrorCode::timeout);
 
-    const auto started = std::chrono::steady_clock::now();
+    TAUREON_REQUIRE(first.error().native_code == static_cast<std::int64_t>(MMSYSERR_ERROR));
+    TAUREON_REQUIRE(std::count(api->events.begin(), api->events.end(), "reset-output") == 1);
+
+    // The fast path is shown by what the driver sees, not by a clock: the second
+    // message is never submitted and no further reset is attempted.
     const auto second = transport->send(
         {MidiBackend::winmm, Midi1NativeMessage{sysex_of(64)}, std::nullopt});
     TAUREON_REQUIRE(!second);
     TAUREON_REQUIRE(second.error().code == MidiErrorCode::invalid_state);
-    TAUREON_REQUIRE(std::chrono::steady_clock::now() - started < std::chrono::milliseconds(40));
     TAUREON_REQUIRE(api->long_messages.size() == 1);
+    TAUREON_REQUIRE(std::count(api->events.begin(), api->events.end(), "reset-output") == 1);
     TAUREON_REQUIRE(transport->diagnostics().transmitted_messages == 0);
 
     api->fail_output_reset = false;
     TAUREON_REQUIRE(transport->close());
     TAUREON_REQUIRE(!api->output_open);
+}
+
+// midiOutReset reports success but the driver still does not return the header.
+void reset_without_returned_header_is_a_timeout_and_keeps_the_header() {
+    auto api = std::make_shared<RealtimeApi>();
+    api->long_send_base = std::chrono::milliseconds(50);
+    api->long_send_per_byte = std::chrono::microseconds(0);
+    auto transport = WinmmTransportTestAccess::create(api);
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open({std::nullopt, endpoints.value()[1].identity}));
+
+    api->defer_long_completions(true);
+    api->reset_returns_pending_long = false;
+    const auto first = transport->send(
+        {MidiBackend::winmm, Midi1NativeMessage{sysex_of(64)}, std::nullopt});
+    TAUREON_REQUIRE(!first);
+    TAUREON_REQUIRE(first.error().code == MidiErrorCode::timeout);
+    TAUREON_REQUIRE(!first.error().native_code.has_value());
+    TAUREON_REQUIRE(std::count(api->events.begin(), api->events.end(), "unprepare-output") == 0);
+    TAUREON_REQUIRE(transport->diagnostics().transmitted_messages == 0);
+
+    const auto second = transport->send(
+        {MidiBackend::winmm, Midi1NativeMessage{sysex_of(64)}, std::nullopt});
+    TAUREON_REQUIRE(!second);
+    TAUREON_REQUIRE(second.error().code == MidiErrorCode::invalid_state);
+    TAUREON_REQUIRE(api->long_messages.size() == 1);
+
+    // A late MOM_DONE releases the header; the next long send works without a close.
+    api->defer_long_completions(false);
+    api->complete_pending_long();
+    TAUREON_REQUIRE(transport->send(
+        {MidiBackend::winmm, Midi1NativeMessage{sysex_of(64)}, std::nullopt}));
+    TAUREON_REQUIRE(transport->diagnostics().transmitted_messages == 1);
+    TAUREON_REQUIRE(transport->close());
+    TAUREON_REQUIRE(!api->output_open);
+}
+
+// The reset returns the header but it cannot be unprepared yet: still a timeout, the
+// header stays owned and is released before the next long send.
+void timeout_with_failed_unprepare_keeps_the_header_for_retry() {
+    auto api = std::make_shared<RealtimeApi>();
+    api->long_send_base = std::chrono::milliseconds(50);
+    api->long_send_per_byte = std::chrono::microseconds(0);
+    auto transport = WinmmTransportTestAccess::create(api);
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open({std::nullopt, endpoints.value()[1].identity}));
+
+    api->defer_long_completions(true);
+    api->output_unprepare_failures = 1;
+    const auto first = transport->send(
+        {MidiBackend::winmm, Midi1NativeMessage{sysex_of(64)}, std::nullopt});
+    TAUREON_REQUIRE(!first);
+    TAUREON_REQUIRE(first.error().code == MidiErrorCode::timeout);
+    TAUREON_REQUIRE(std::count(api->events.begin(), api->events.end(), "unprepare-output") == 1);
+    TAUREON_REQUIRE(transport->diagnostics().transmitted_messages == 0);
+
+    api->defer_long_completions(false);
+    TAUREON_REQUIRE(transport->send(
+        {MidiBackend::winmm, Midi1NativeMessage{sysex_of(64)}, std::nullopt}));
+    // Retried unprepare of the retained header, then the unprepare of the new one.
+    TAUREON_REQUIRE(std::count(api->events.begin(), api->events.end(), "unprepare-output") == 3);
+    TAUREON_REQUIRE(transport->diagnostics().transmitted_messages == 1);
+    TAUREON_REQUIRE(transport->close());
+    TAUREON_REQUIRE(!api->output_open);
+}
+
+// The audit case with the production timing: 32 KiB through a driver that reports
+// MOM_DONE at MIDI DIN speed (320 microseconds per byte, about 10.5 s). The former
+// fixed 5 s wait aborted this message and still reported success.
+void din_speed_32_kib_send_completes_with_default_timing() {
+    auto api = std::make_shared<RealtimeApi>();
+    auto transport = WinmmTransportTestAccess::create(api);
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open({std::nullopt, endpoints.value()[1].identity}));
+
+    std::vector<std::uint8_t> sysex(32768);
+    sysex.front() = 0xF0;
+    sysex.back() = 0xF7;
+    for (std::size_t index = 1; index + 1 < sysex.size(); ++index) {
+        sysex[index] = static_cast<std::uint8_t>((index * 11) & 0x7F);
+    }
+    api->defer_long_completions(true);
+    std::thread driver([&] {
+        if (!api->wait_until_long_is_pending()) return;
+        std::this_thread::sleep_for(std::chrono::microseconds(320) * sysex.size());
+        api->complete_pending_long();
+    });
+    const auto sent = transport->send(
+        {MidiBackend::winmm, Midi1NativeMessage{sysex}, std::nullopt});
+    driver.join();
+    TAUREON_REQUIRE(sent);
+    TAUREON_REQUIRE(std::count(api->events.begin(), api->events.end(), "reset-output") == 0);
+    TAUREON_REQUIRE(api->long_messages.size() == 1);
+    TAUREON_REQUIRE(api->long_messages.front() == sysex);
+    TAUREON_REQUIRE(transport->diagnostics().transmitted_messages == 1);
+    TAUREON_REQUIRE(transport->close());
 }
 
 } // namespace
@@ -788,5 +892,8 @@ int main() {
         long_send_timeout_is_a_failure_even_when_reset_returns_the_header();
         long_send_allowance_scales_with_the_message_size();
         unreturned_long_header_fails_later_sends_fast_until_close();
+        reset_without_returned_header_is_a_timeout_and_keeps_the_header();
+        timeout_with_failed_unprepare_keeps_the_header_for_retry();
+        din_speed_32_kib_send_completes_with_default_timing();
     });
 }

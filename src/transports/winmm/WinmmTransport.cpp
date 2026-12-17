@@ -742,8 +742,18 @@ struct WinmmTransport::Impl {
                  "WinMM long messages must be complete F0...F7 SysEx frames", {}, std::nullopt});
         }
 
+        if (midi1->bytes.size() > MAXDWORD) {
+            // MIDIHDR carries a 32-bit length; a narrowed length would send a different
+            // message than the one the wait below is sized for.
+            return Result<void>::failure(
+                {MidiErrorCode::resource_limit_exceeded,
+                 "WinMM cannot send a long message of more than 4 GiB", {}, std::nullopt});
+        }
         const auto reclaimed = reclaim_output_buffers();
         if (!reclaimed) return reclaimed;
+        // Reserve the owner slot first: a failed allocation after a successful prepare
+        // would otherwise leave the prepared header with a local owner only.
+        output_buffers.reserve(output_buffers.size() + 1);
         auto buffer = std::make_unique<WinmmOutputBuffer>(*native_api, output_handle, midi1->bytes);
         const auto prepared = buffer->prepare();
         if (!prepared) return prepared;
@@ -759,22 +769,27 @@ struct WinmmTransport::Impl {
         const auto timing = native_api->long_send_timing();
         const auto allowance =
             timing.base +
-            std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::ceil<std::chrono::milliseconds>(
                 timing.per_byte *
                 static_cast<std::chrono::microseconds::rep>(midi1->bytes.size()));
         if (!wait_for_output_buffers("midiOutLongMsg", allowance)) {
-            // The driver did not finish in time. midiOutReset aborts the message, so the
-            // device may have received only part of it: this is never a successful send,
-            // whether or not the reset hands the header back.
+            // The driver did not finish in time. midiOutReset is asked to abort the
+            // message, so the device may have received only part of it: this is never a
+            // successful send, whether or not the reset works or hands the header back.
+            const auto reset = native_api->reset_output(output_handle);
+            if (reset != MMSYSERR_NOERROR) {
+                return Result<void>::failure(
+                    {MidiErrorCode::timeout,
+                     "WinMM did not finish the long message in time and midiOutReset could "
+                     "not abort it; the device may have received only part of it",
+                     "midiOutLongMsg", static_cast<std::int64_t>(reset)});
+            }
             const Result<void> timed_out = Result<void>::failure(
                 {MidiErrorCode::timeout,
-                 "WinMM did not finish the long message in time; it was aborted and may "
-                 "have been sent only in part",
+                 "WinMM did not finish the long message in time; an abort was requested "
+                 "and the device may have received only part of it",
                  "midiOutLongMsg", std::nullopt});
-            if (native_api->reset_output(output_handle) != MMSYSERR_NOERROR) return timed_out;
-            if (!wait_for_output_buffers("midiOutReset", timing.base)) {
-                return timed_out;
-            }
+            if (!wait_for_output_buffers("midiOutReset", timing.base)) return timed_out;
             // A header that cannot be unprepared stays owned for a later retry.
             if (output_buffers.back()->unprepare()) output_buffers.pop_back();
             return timed_out;
