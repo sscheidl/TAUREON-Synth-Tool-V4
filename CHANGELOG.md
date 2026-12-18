@@ -10,6 +10,13 @@ All notable TAUREON V4 changes will be documented here.
   without a higher `TAUREON_MIDI_ENGINE_VERSION` than on the default branch
   (`tools/CheckEngineHeaderVersion.cmake`, tested by `engine_header_version_check`).
 
+### SysEx files
+
+- Outside Windows, saving a `.syx` file with replacement no longer deletes the existing
+  file before moving the new one into place; `rename` replaces it in one step, and the
+  temporary file is synced first. Without replacement, a hard link claims the name only
+  if it is still free. Windows behaviour is unchanged.
+
 ### MIDI engine
 
 - WinMM: a route that goes away while open (MIM_CLOSE/MOM_CLOSE without `close()`, or
