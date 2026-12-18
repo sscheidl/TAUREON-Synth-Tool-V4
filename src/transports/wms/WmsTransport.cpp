@@ -1,9 +1,11 @@
 #include <taureon/transports/wms/WmsTransport.hpp>
 
+#include "UmpChunking.hpp"
 #include "WmsEndpointTracker.hpp"
 #include "WmsReceiveQueue.hpp"
 #include "WmsRoutes.hpp"
 #include <taureon/core/midi/RouteResolver.hpp>
+#include <taureon/core/midi/Ump.hpp>
 
 #include <windows.h>
 #include <objbase.h>
@@ -23,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -607,13 +610,8 @@ struct WmsTransport::Impl {
         }
     }
 
-    static std::size_t ump_packet_word_count(const std::uint32_t first_word) noexcept {
-        constexpr std::size_t sizes[16]{1, 1, 1, 2, 2, 4, 1, 1,
-                                        2, 2, 3, 3, 4, 4, 4, 4};
-        return sizes[(first_word >> 28u) & 0x0Fu];
-    }
-
-    Result<void> send_on_worker(const NativeMidiMessage& message) {
+    Result<void> send_on_worker(const NativeMidiMessage& message,
+                                const MidiSendControl* control = nullptr) {
         if (route_lost.load(std::memory_order_acquire)) {
             return Result<void>::failure({MidiErrorCode::transport_disconnected,
                                           "the WMS endpoint is no longer available; close and "
@@ -636,7 +634,7 @@ struct WmsTransport::Impl {
         }
         for (std::size_t offset = 0; offset < ump->words.size();) {
             const auto first_word = ump->words[offset];
-            const auto packet_size = ump_packet_word_count(first_word);
+            const auto packet_size = midi::ump_packet_word_count(first_word);
             if (offset + packet_size > ump->words.size()) {
                 return Result<void>::failure(
                     {MidiErrorCode::incomplete_data, "truncated UMP packet", "WMS",
@@ -658,12 +656,65 @@ struct WmsTransport::Impl {
             if (message.timestamp && message.timestamp->domain == "wms-native-ticks") {
                 timestamp = message.timestamp->native_value;
             }
-            const auto result = transmit_connection.SendMultipleMessagesWordList(
-                timestamp, ump->words);
-            if (!native::MidiEndpointConnection::SendMessageSucceeded(result)) {
+            // The API rejects a call that carries more words than the connection
+            // supports, so a long SysEx7 message is handed over in several calls, split
+            // between whole packets. The limit is the connection's own and is not assumed.
+            // A scheduled message stays in one call: the service orders by arrival only
+            // within its scheduler queue, so parts that straddle the due time could be
+            // delivered out of order.
+            const bool scheduled =
+                timestamp != native::MidiClock::TimestampConstantSendImmediately();
+            auto refused = native::MidiSendMessageResults{};
+            std::optional<MidiError> raised;
+            ChunkPacing pacing;
+            if (control != nullptr) {
+                pacing.chunk_words = control->chunk_bytes / sizeof(std::uint32_t);
+                pacing.delay = control->chunk_delay;
+                pacing.stop = control->stop;
+                if (control->on_progress) {
+                    pacing.on_progress = [control](const std::size_t words) {
+                        control->on_progress(words * sizeof(std::uint32_t));
+                    };
+                }
+            }
+            const auto outcome = send_ump_paced(
+                ump->words, transmit_connection.GetSupportedMaxMidiWordsPerTransmission(),
+                !scheduled, pacing, [&](const std::span<const std::uint32_t> chunk) {
+                    try {
+                        // The parts are sent from the caller's storage: no allocation
+                        // can fail between two transmissions of one message.
+                        const auto result = transmit_connection.SendMultipleMessagesWordArray(
+                            timestamp,
+                            static_cast<std::uint32_t>(chunk.data() - ump->words.data()),
+                            static_cast<std::uint32_t>(chunk.size()), ump->words);
+                        if (native::MidiEndpointConnection::SendMessageSucceeded(result)) {
+                            return true;
+                        }
+                        refused = result;
+                    } catch (const winrt::hresult_error& error) {
+                        raised = wms_error(MidiErrorCode::native_api_error,
+                                           "WMS UMP send failed", &error);
+                    }
+                    return false;
+                });
+            if (!outcome) return Result<void>::failure(outcome.error());
+            if (outcome.value().stopped) {
                 return Result<void>::failure(
-                    {MidiErrorCode::native_api_error, "WMS UMP send failed", "WMS",
-                     static_cast<std::int64_t>(result)});
+                    {MidiErrorCode::transfer_cancelled,
+                     "WMS send cancelled" + describe_partial_send(outcome.value()), "WMS",
+                     std::nullopt});
+            }
+            if (!outcome.value().complete) {
+                const auto progress = describe_partial_send(outcome.value());
+                if (raised) {
+                    raised->message += progress;
+                    return Result<void>::failure(std::move(*raised));
+                }
+                return Result<void>::failure(
+                    {MidiErrorCode::native_api_error,
+                     "WMS UMP send failed: " +
+                         describe_send_results(static_cast<std::uint32_t>(refused)) + progress,
+                     "WMS", static_cast<std::int64_t>(refused)});
             }
             ++transmitted_messages;
             return Result<void>::success();
@@ -683,7 +734,7 @@ MidiBackend WmsTransport::backend() const noexcept {
 }
 
 MidiTransportCapabilities WmsTransport::capabilities() const noexcept {
-    return {true, true, true, true, true};
+    return {true, true, true, true, true, true};
 }
 
 MidiTransportDiagnostics WmsTransport::diagnostics() const noexcept {
@@ -736,6 +787,16 @@ Result<void> WmsTransport::close() {
     result = lifecycle_.complete_close();
     if (!result) lifecycle_.fail();
     return result;
+}
+
+Result<void> WmsTransport::send_controlled(const NativeMidiMessage& message,
+                                           const MidiSendControl& control) {
+    if (lifecycle_.state() != TransportState::open) {
+        return Result<void>::failure(
+            {MidiErrorCode::invalid_state, "WMS transport is not open", "WMS", std::nullopt});
+    }
+    return impl_->invoke(
+        [this, &message, &control] { return impl_->send_on_worker(message, &control); });
 }
 
 Result<void> WmsTransport::send(const NativeMidiMessage& message) {

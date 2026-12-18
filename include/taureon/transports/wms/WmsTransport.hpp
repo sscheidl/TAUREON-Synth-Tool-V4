@@ -22,6 +22,11 @@ public:
     [[nodiscard]] Result<void> open(const MidiConnectionRequest& request) override;
     [[nodiscard]] Result<void> close() override;
     [[nodiscard]] Result<void> send(const NativeMidiMessage& message) override;
+    // Honours the stop between transmissions; with chunk_bytes, a message is handed to
+    // the service in parts of about that size, chunk_delay apart, with progress after each.
+    // A part the service has taken over cannot be recalled.
+    [[nodiscard]] Result<void> send_controlled(const NativeMidiMessage& message,
+                                               const MidiSendControl& control) override;
     void set_message_handler(MidiMessageHandler handler) override;
     void set_stream_event_handler(MidiStreamEventHandler handler) override;
     void set_endpoint_change_handler(EndpointChangeHandler handler) override;

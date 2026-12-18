@@ -16,6 +16,7 @@
 #include <QEventLoop>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QStatusBar>
 
 #include <algorithm>
 #include <atomic>
@@ -232,11 +233,37 @@ struct ProductHost {
         auto* connect_button = window->findChild<QPushButton*>("connectButton");
         TAUREON_REQUIRE(backend_selector && receive && transmit && connect_button);
 
+        // MainWindow starts an Auto selection in its constructor and disables the
+        // backend selector until it ends. A change made before then is dropped by
+        // begin_backend_selection(), so the list would keep the Auto result. In the
+        // WinMM host the Auto request for WMS is refused by the factory, which left
+        // both route lists empty.
+        TAUREON_REQUIRE(process_until([&] { return backend_selector->isEnabled(); }));
         backend_selector->setCurrentIndex(
             backend == midi::MidiBackend::windows_midi_services ? 1 : 2);
-        TAUREON_REQUIRE(process_until([&] {
+        const bool listed = process_until([&] {
             return find_route(*receive, input_name) > 0 && find_route(*transmit, output_name) > 0;
-        }));
+        });
+        if (!listed) {
+            // Say what the lists held, so a missing or renamed route can be told apart.
+            const auto dump = [](const char* label, const QComboBox& selector) {
+                std::cerr << label << " (" << selector.count() << " entries):\n";
+                for (int index = 0; index < selector.count(); ++index) {
+                    std::cerr << "  [" << index << "] "
+                              << selector.itemText(index).toStdString() << "\n";
+                }
+            };
+            std::cerr << "Expected input containing '" << input_name << "' and output containing '"
+                      << output_name << "' on backend "
+                      << backend_selector->currentText().toStdString() << "\n";
+            dump("Input routes", *receive);
+            dump("Output routes", *transmit);
+            std::cerr << "Backend selector enabled: "
+                      << (backend_selector->isEnabled() ? "yes" : "no") << "\n"
+                      << "Status bar: " << window->statusBar()->currentMessage().toStdString()
+                      << "\n";
+        }
+        TAUREON_REQUIRE(listed);
         receive->setCurrentIndex(find_route(*receive, input_name));
         transmit->setCurrentIndex(find_route(*transmit, output_name));
         TAUREON_REQUIRE(connect_button->isEnabled());
