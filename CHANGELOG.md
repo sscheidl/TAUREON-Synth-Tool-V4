@@ -42,6 +42,18 @@ All notable TAUREON V4 changes will be documented here.
   and with `chunk_bytes` a SysEx goes out as several long-message buffers in order,
   `chunk_delay` apart (every part, however short, through `midiOutLongMsg`). Pacing is
   off by default. Covered by fake-driver tests; not validated on MIDI hardware.
+- WMS receive: the backlog behind a busy worker is limited in bytes (4 MiB of UMP words)
+  instead of 1024 messages, so a 1 MiB SysEx is no longer cut off at about 6 KB. An
+  overflow is one ordered `queue_overflow` marker per group and overflow run; the run
+  ends with the next message of that group that is kept. A message the handler cannot
+  read becomes an ordered loss instead of only a counter.
+- WMS close: no application handler runs after `close()` returns, and a late callback
+  from a closed session is never delivered into a later one. Before, a message accepted
+  while `close()` ran could reach the handlers afterwards.
+- WMS: the worker thread is now started after all other transport members exist; before,
+  it could run while some of them were still being initialised.
+- The queue is WinRT-free and tested on every platform; the transport itself is
+  compiled with WMS enabled in CI but not run against Windows MIDI Services there.
 
 - WinMM: a long (SysEx) message that the driver does not report as finished in time
   is no longer counted as sent. The wait now grows with the message size (5 s plus
