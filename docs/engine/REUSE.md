@@ -148,7 +148,9 @@ because the service orders a scheduled message only within one call. UMP message
   authoritative.
 - UMP words can be carried without lossy flattening; generic MIDI 1.0 SysEx
   can be converted to/from UMP SysEx7 byte-exactly.
-- SysEx capture reports incomplete, malformed, and known-loss-affected frames;
+- SysEx capture reports incomplete, malformed, and known-loss-affected frames; a
+  frame is limited to 16 MiB by default; channel and system messages outside a MIDI 1.0
+  frame are not reported; a loss without a group taints every UMP group;
   transfer supports ordered submission, pacing, progress, and cancellation.
 - MIDI 2.0 Channel Voice semantics, SysEx8, MIDI-CI, and MPE zone/note-state
   interpretation are **not** implemented by this package.
