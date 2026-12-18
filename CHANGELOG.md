@@ -4,6 +4,13 @@ All notable TAUREON V4 changes will be documented here.
 
 ## [Unreleased]
 
+### SysEx files
+
+- Outside Windows, saving a `.syx` file with replacement no longer deletes the existing
+  file before moving the new one into place; `rename` replaces it in one step, and the
+  temporary file is synced first. Without replacement, a hard link claims the name only
+  if it is still free. Windows behaviour is unchanged.
+
 ### MIDI engine
 
 - WinMM: a long (SysEx) message that the driver does not report as finished in time

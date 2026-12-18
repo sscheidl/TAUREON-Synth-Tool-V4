@@ -123,6 +123,28 @@ void syx_file_error_context_tests() {
 #else
     TAUREON_REQUIRE(contains(replace_result.error().native_api, "rename"));
 #endif
+    // A failed replace leaves the destination as it was.
+    TAUREON_REQUIRE(std::filesystem::is_directory(replace_directory));
+}
+
+// Without permission to replace, an existing file is kept and the call fails; with it,
+// the file is replaced and no temporary file is left behind.
+void syx_file_replace_rules() {
+    const auto base = std::filesystem::current_path();
+    const auto target = base / "stage3-replace-rules.syx";
+    const auto temporary = std::filesystem::path(target.string() + ".taureon.tmp");
+    Cleanup cleanup{{target, temporary}};
+    std::error_code error;
+    std::filesystem::remove(target, error);
+
+    const std::vector<sysex::SysExFrame> first{frame({0xf0, 0x7d, 0x01, 0xf7})};
+    const std::vector<sysex::SysExFrame> second{frame({0xf0, 0x7d, 0x02, 0x03, 0xf7})};
+    TAUREON_REQUIRE(sysex::save_syx_frames(target, first));
+    TAUREON_REQUIRE(!sysex::save_syx_frames(target, second));
+    TAUREON_REQUIRE(sysex::load_syx_file(target).value().raw_bytes == first.front().bytes);
+    TAUREON_REQUIRE(sysex::save_syx_frames(target, second, true));
+    TAUREON_REQUIRE(sysex::load_syx_file(target).value().raw_bytes == second.front().bytes);
+    TAUREON_REQUIRE(!std::filesystem::exists(temporary));
 }
 
 } // namespace
@@ -131,5 +153,6 @@ int main() {
     return test::run([] {
         syx_file_tests();
         syx_file_error_context_tests();
+        syx_file_replace_rules();
     });
 }
