@@ -3,6 +3,8 @@
 #include <taureon/core/sysex/SysEx7.hpp>
 #include "transports/wms/UmpChunking.hpp"
 
+#include <chrono>
+#include <stop_token>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -253,6 +255,79 @@ void send_result_flags_are_named() {
     TAUREON_REQUIRE(describe_send_results(0u) == "unknown flags 0");
 }
 
+// Issue #33 for WMS: smaller parts, a pause between them, progress and a stop.
+void paced_parts_report_progress_and_honour_the_pause() {
+    const auto dump = sysex7_words(2 + 100 * 6); // 200 words
+    std::vector<std::size_t> progress;
+    std::vector<std::size_t> sizes;
+    midi::wms::ChunkPacing pacing;
+    pacing.chunk_words = 64;
+    pacing.delay = std::chrono::milliseconds(20);
+    pacing.on_progress = [&](const std::size_t words) { progress.push_back(words); };
+    const auto started = std::chrono::steady_clock::now();
+    const auto outcome = midi::wms::send_ump_paced(dump, wms_limit, true, pacing, [&](const auto chunk) {
+        sizes.push_back(chunk.size());
+        return true;
+    });
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    TAUREON_REQUIRE(outcome && outcome.value().complete && !outcome.value().stopped);
+    TAUREON_REQUIRE(sizes == std::vector<std::size_t>({64, 64, 64, 8}));
+    TAUREON_REQUIRE(progress == std::vector<std::size_t>({64, 128, 192, 200}));
+    TAUREON_REQUIRE(elapsed >= std::chrono::milliseconds(60));
+}
+
+void a_stop_between_parts_ends_the_transfer() {
+    const auto dump = sysex7_words(2 + 100 * 6);
+    std::stop_source source;
+    midi::wms::ChunkPacing pacing;
+    pacing.chunk_words = 64;
+    pacing.delay = std::chrono::seconds(10);
+    pacing.stop = source.get_token();
+    pacing.on_progress = [&](const std::size_t words) {
+        if (words == 64) source.request_stop();
+    };
+    std::size_t calls = 0;
+    const auto started = std::chrono::steady_clock::now();
+    const auto outcome = midi::wms::send_ump_paced(dump, wms_limit, true, pacing, [&](const auto) {
+        ++calls;
+        return true;
+    });
+    TAUREON_REQUIRE(std::chrono::steady_clock::now() - started < std::chrono::seconds(2));
+    TAUREON_REQUIRE(outcome && outcome.value().stopped && !outcome.value().complete);
+    TAUREON_REQUIRE(outcome.value().accepted_words == 64);
+    TAUREON_REQUIRE(calls == 1);
+
+    // A stop before the first part sends nothing.
+    calls = 0;
+    const auto none = midi::wms::send_ump_paced(dump, wms_limit, true, pacing, [&](const auto) {
+        ++calls;
+        return true;
+    });
+    TAUREON_REQUIRE(none && none.value().stopped && calls == 0);
+}
+
+// Pacing never splits a packet and never applies to a scheduled message.
+void pacing_keeps_packets_whole_and_skips_scheduled_messages() {
+    const std::vector<std::uint32_t> flex{0xd0000000u, 1u, 2u, 3u, 0xd0000000u, 4u, 5u, 6u};
+    midi::wms::ChunkPacing pacing;
+    pacing.chunk_words = 1; // below the largest packet: parts of four words
+    std::vector<std::size_t> sizes;
+    const auto outcome = midi::wms::send_ump_paced(flex, wms_limit, true, pacing, [&](const auto chunk) {
+        sizes.push_back(chunk.size());
+        return true;
+    });
+    TAUREON_REQUIRE(outcome && outcome.value().complete);
+    TAUREON_REQUIRE(sizes == std::vector<std::size_t>({4, 4}));
+
+    const auto dump = sysex7_words(2 + 100 * 6);
+    std::size_t calls = 0;
+    const auto scheduled = midi::wms::send_ump_paced(dump, wms_limit, false, pacing, [&](const auto) {
+        ++calls;
+        return true;
+    });
+    TAUREON_REQUIRE(scheduled && scheduled.value().complete && calls == 1);
+}
+
 } // namespace
 
 int main() {
@@ -266,5 +341,8 @@ int main() {
         mixed_sizes_at_the_real_limit_and_a_late_truncation();
         a_scheduled_message_is_never_spread_over_several_transmissions();
         send_result_flags_are_named();
+        paced_parts_report_progress_and_honour_the_pause();
+        a_stop_between_parts_ends_the_transfer();
+        pacing_keeps_packets_whole_and_skips_scheduled_messages();
     });
 }

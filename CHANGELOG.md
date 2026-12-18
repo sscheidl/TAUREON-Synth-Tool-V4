@@ -23,6 +23,10 @@ All notable TAUREON V4 changes will be documented here.
 - `SysExStreamParser` and `SysEx7Assembler` limit one frame to 16 MiB by default (a
   constructor argument changes it). A longer frame is reported once as malformed with
   `resource_limit_exceeded` in its issue text, and its rest is skipped.
+- WMS supports send control (`supports_send_control`): a stop or the transfer timeout
+  ends a message between two transmissions to the service, and `chunk_bytes` /
+  `chunk_delay` pace a large message in smaller parts with progress after each. A
+  scheduled message stays in one transmission and is not paced.
 
 - Package version 0.4.0: installed headers changed. `IMidiTransport` gains
   `send_controlled()` with `MidiSendControl` (stop token, optional parts and pause,
