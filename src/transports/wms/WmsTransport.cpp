@@ -1,5 +1,6 @@
 #include <taureon/transports/wms/WmsTransport.hpp>
 
+#include "WmsEndpointTracker.hpp"
 #include "WmsReceiveQueue.hpp"
 #include <taureon/core/midi/RouteResolver.hpp>
 
@@ -107,6 +108,22 @@ struct WmsTransport::Impl {
     // Shared with the MessageReceived handlers, which can outlive a connection and even
     // this object; the queue rejects them once their session is closed.
     std::shared_ptr<WmsReceiveQueue> receive_queue;
+
+    // Endpoint watcher. Its handlers run on WinRT threads and hand plain route lists to
+    // the worker through the gate, which ~Impl closes before the worker stops.
+    struct WatchGate {
+        std::mutex mutex;
+        Impl* target{};
+    };
+    std::shared_ptr<WatchGate> watch_gate;
+    enumeration::MidiEndpointDeviceWatcher watcher{nullptr};       // worker
+    winrt::event_token watcher_added{};                           // worker
+    winrt::event_token watcher_removed{};                         // worker
+    winrt::event_token watcher_updated{};                         // worker
+    winrt::event_token watcher_completed{};                       // worker
+    WmsEndpointTracker endpoint_tracker;                           // worker
+    // The open route went away: state() reports failed and sends fail until close().
+    std::atomic<bool> route_lost{false};
     std::atomic<std::uint64_t> delivered_messages{0};
     std::atomic<std::uint64_t> transmitted_messages{0};
     std::atomic<bool> worker_mta_apartment_observed{false};
@@ -121,7 +138,7 @@ struct WmsTransport::Impl {
 
     Impl()
         : receive_queue(std::make_shared<WmsReceiveQueue>([this] { wake_worker(); })),
-          worker([this] { worker_main(); }) {
+          watch_gate(std::make_shared<WatchGate>()), worker([this] { worker_main(); }) {
         std::unique_lock lock(queue_mutex);
         queue_changed.wait(lock, [this] { return startup_complete; });
     }
@@ -129,6 +146,11 @@ struct WmsTransport::Impl {
     ~Impl() {
         static_cast<void>(invoke([this] { return close_on_worker(); }));
         receive_queue->close_session();
+        {
+            // No watcher handler posts to the worker after this.
+            std::scoped_lock lock(watch_gate->mutex);
+            watch_gate->target = nullptr;
+        }
         {
             std::scoped_lock lock(queue_mutex);
             stopping = true;
@@ -210,9 +232,131 @@ struct WmsTransport::Impl {
         } catch (const std::exception& error) {
             startup_error = wms_error(MidiErrorCode::backend_unavailable, error.what());
         }
+        if (!startup_error) start_watcher();
+    }
+
+    static enumeration::MidiEndpointDeviceInformationFilters endpoint_filters() noexcept {
+        return enumeration::MidiEndpointDeviceInformationFilters::AllStandardEndpoints |
+               enumeration::MidiEndpointDeviceInformationFilters::DiagnosticLoopback |
+               enumeration::MidiEndpointDeviceInformationFilters::VirtualDeviceResponder;
+    }
+
+    // Any thread. Hands an endpoint event to the worker while the transport exists.
+    static void post_endpoint_event(const std::shared_ptr<WatchGate>& gate,
+                                    std::function<void(Impl&)> event) {
+        std::scoped_lock gate_lock(gate->mutex);
+        auto* impl = gate->target;
+        if (impl == nullptr) return;
+        {
+            std::scoped_lock lock(impl->queue_mutex);
+            impl->commands.emplace_back([impl, event = std::move(event)] { event(*impl); });
+        }
+        impl->queue_changed.notify_one();
+    }
+
+    static void watch_endpoint(const std::shared_ptr<WatchGate>& gate,
+                               const enumeration::MidiEndpointDeviceInformation& device,
+                               const bool update) {
+        try {
+            auto endpoint_id = winrt::to_string(device.EndpointDeviceId());
+            auto routes = routes_of(device);
+            post_endpoint_event(gate, [endpoint_id = std::move(endpoint_id),
+                                       routes = std::move(routes), update](Impl& impl) mutable {
+                impl.apply_endpoint_changes(
+                    update ? impl.endpoint_tracker.updated(endpoint_id, std::move(routes)) :
+                             impl.endpoint_tracker.added(endpoint_id, std::move(routes)));
+            });
+        } catch (...) {
+            // A device that cannot be read is reported by the next event or enumerate().
+        }
+    }
+
+    // Worker. Without a watcher the transport still works; it reports no endpoint
+    // changes then.
+    void start_watcher() noexcept {
+        try {
+            {
+                std::scoped_lock lock(watch_gate->mutex);
+                watch_gate->target = this;
+            }
+            watcher = enumeration::MidiEndpointDeviceWatcher::Create(endpoint_filters());
+            if (!watcher) return;
+            const auto gate = watch_gate;
+            watcher_added = watcher.Added(
+                [gate](enumeration::MidiEndpointDeviceWatcher const&,
+                       enumeration::MidiEndpointDeviceInformationAddedEventArgs const& args) {
+                    watch_endpoint(gate, args.AddedDevice(), false);
+                });
+            watcher_updated = watcher.Updated(
+                [gate](enumeration::MidiEndpointDeviceWatcher const&,
+                       enumeration::MidiEndpointDeviceInformationUpdatedEventArgs const& args) {
+                    watch_endpoint(gate, args.UpdatedDevice(), true);
+                });
+            watcher_removed = watcher.Removed(
+                [gate](enumeration::MidiEndpointDeviceWatcher const&,
+                       enumeration::MidiEndpointDeviceInformationRemovedEventArgs const& args) {
+                    try {
+                        auto endpoint_id = winrt::to_string(args.RemovedDevice().EndpointDeviceId());
+                        post_endpoint_event(gate, [endpoint_id = std::move(endpoint_id)](Impl& impl) {
+                            impl.apply_endpoint_changes(impl.endpoint_tracker.removed(endpoint_id));
+                        });
+                    } catch (...) {
+                    }
+                });
+            watcher_completed = watcher.EnumerationCompleted(
+                [gate](enumeration::MidiEndpointDeviceWatcher const&,
+                       winrt::Windows::Foundation::IInspectable const&) {
+                    try {
+                        post_endpoint_event(gate, [](Impl& impl) {
+                            impl.endpoint_tracker.enumeration_completed();
+                        });
+                    } catch (...) {
+                    }
+                });
+            watcher.Start();
+        } catch (...) {
+            stop_watcher();
+        }
+    }
+
+    void stop_watcher() noexcept {
+        try {
+            if (watcher) {
+                watcher.Stop();
+                if (watcher_added) watcher.Added(watcher_added);
+                if (watcher_updated) watcher.Updated(watcher_updated);
+                if (watcher_removed) watcher.Removed(watcher_removed);
+                if (watcher_completed) watcher.EnumerationCompleted(watcher_completed);
+            }
+        } catch (...) {
+        }
+        watcher_added = {};
+        watcher_updated = {};
+        watcher_removed = {};
+        watcher_completed = {};
+        watcher = nullptr;
+    }
+
+    // Worker. A lost selected route fails the transport; every change goes to the
+    // endpoint handler, under the same rules as the other handlers.
+    void apply_endpoint_changes(const std::vector<EndpointChange>& changes) {
+        if (changes.empty()) return;
+        for (const auto& change : changes) {
+            if (change.kind == EndpointChangeKind::selected_route_unavailable) {
+                route_lost.store(true, std::memory_order_release);
+            }
+        }
+        EndpointChangeHandler handler;
+        {
+            std::scoped_lock lock(handler_mutex);
+            handler = endpoint_handler;
+        }
+        if (!handler) return;
+        for (const auto& change : changes) handler(change);
     }
 
     void shutdown_runtime() noexcept {
+        stop_watcher();
         if (apartment_initialized) {
             winrt::uninit_apartment();
             apartment_initialized = false;
@@ -256,9 +400,9 @@ struct WmsTransport::Impl {
         return Result<void>::success();
     }
 
-    void append_route(std::vector<MidiEndpointDescriptor>& routes,
-                      const enumeration::MidiEndpointDeviceInformation& endpoint,
-                      const std::uint8_t group, const MidiDirection direction) const {
+    static void append_route(std::vector<MidiEndpointDescriptor>& routes,
+                             const enumeration::MidiEndpointDeviceInformation& endpoint,
+                             const std::uint8_t group, const MidiDirection direction) {
         const auto endpoint_id = winrt::to_string(endpoint.EndpointDeviceId());
         const auto name = winrt::to_string(endpoint.Name());
         routes.push_back({{MidiBackend::windows_midi_services, direction,
@@ -269,36 +413,42 @@ struct WmsTransport::Impl {
                           std::nullopt, std::nullopt});
     }
 
+    static std::vector<MidiEndpointDescriptor> routes_of(
+        const enumeration::MidiEndpointDeviceInformation& endpoint) {
+        std::vector<MidiEndpointDescriptor> routes;
+        for (const auto& block : endpoint.GetGroupTerminalBlocks()) {
+            const auto first_group = block.FirstGroup().Index();
+            for (std::uint8_t offset = 0; offset < block.GroupCount(); ++offset) {
+                const auto group = static_cast<std::uint8_t>(first_group + offset);
+                if (block.Direction() == enumeration::MidiGroupTerminalBlockDirection::BlockInput) {
+                    // Block directions are from the device's perspective: its input is our TX.
+                    append_route(routes, endpoint, group, MidiDirection::output);
+                } else if (block.Direction() ==
+                           enumeration::MidiGroupTerminalBlockDirection::BlockOutput) {
+                    append_route(routes, endpoint, group, MidiDirection::input);
+                } else {
+                    append_route(routes, endpoint, group, MidiDirection::input);
+                    append_route(routes, endpoint, group, MidiDirection::output);
+                }
+            }
+        }
+        return routes;
+    }
+
     Result<std::vector<MidiEndpointDescriptor>> enumerate_on_worker() const {
         const auto runtime = require_runtime();
         if (!runtime) {
             return Result<std::vector<MidiEndpointDescriptor>>::failure(runtime.error());
         }
         try {
-            const auto filters = enumeration::MidiEndpointDeviceInformationFilters::AllStandardEndpoints |
-                                 enumeration::MidiEndpointDeviceInformationFilters::DiagnosticLoopback |
-                                 enumeration::MidiEndpointDeviceInformationFilters::VirtualDeviceResponder;
             const auto endpoints = enumeration::MidiEndpointDeviceInformation::FindAll(
-                enumeration::MidiEndpointDeviceInformationSortOrder::EndpointDeviceId, filters);
+                enumeration::MidiEndpointDeviceInformationSortOrder::EndpointDeviceId,
+                endpoint_filters());
             std::vector<MidiEndpointDescriptor> routes;
             for (const auto& endpoint : endpoints) {
-                for (const auto& block : endpoint.GetGroupTerminalBlocks()) {
-                    const auto first_group = block.FirstGroup().Index();
-                    for (std::uint8_t offset = 0; offset < block.GroupCount(); ++offset) {
-                        const auto group = static_cast<std::uint8_t>(first_group + offset);
-                        if (block.Direction() ==
-                            enumeration::MidiGroupTerminalBlockDirection::BlockInput) {
-                            // Block directions are from the device's perspective: its input is our TX.
-                            append_route(routes, endpoint, group, MidiDirection::output);
-                        } else if (block.Direction() ==
-                                   enumeration::MidiGroupTerminalBlockDirection::BlockOutput) {
-                            append_route(routes, endpoint, group, MidiDirection::input);
-                        } else {
-                            append_route(routes, endpoint, group, MidiDirection::input);
-                            append_route(routes, endpoint, group, MidiDirection::output);
-                        }
-                    }
-                }
+                auto endpoint_routes = routes_of(endpoint);
+                routes.insert(routes.end(), std::make_move_iterator(endpoint_routes.begin()),
+                              std::make_move_iterator(endpoint_routes.end()));
             }
             return Result<std::vector<MidiEndpointDescriptor>>::success(std::move(routes));
         } catch (const winrt::hresult_error& error) {
@@ -363,6 +513,8 @@ struct WmsTransport::Impl {
         if (!rx) return rx;
         const auto tx = validate(request.transmit_route, MidiDirection::output);
         if (!tx) return tx;
+        route_lost.store(false, std::memory_order_release);
+        endpoint_tracker.select(request.receive_route, request.transmit_route);
 
         try {
             // Accept from the start: messages begin to flow at Open().
@@ -424,6 +576,10 @@ struct WmsTransport::Impl {
         // nothing is carried into a later session.
         receive_queue->close_session();
         while (auto event = receive_queue->pop()) process_received(std::move(*event));
+        endpoint_tracker.clear_selection();
+        // Disconnecting from an endpoint that has gone away may fail; that must not make
+        // close() fail once the loss has been reported.
+        const bool endpoint_gone = route_lost.exchange(false, std::memory_order_acq_rel);
         try {
             if (session) {
                 for (auto& state : connections) {
@@ -444,7 +600,10 @@ struct WmsTransport::Impl {
             return Result<void>::success();
         } catch (const winrt::hresult_error& error) {
             connections.clear();
+            transmit_connection = nullptr;
+            transmit_group.reset();
             session = nullptr;
+            if (endpoint_gone) return Result<void>::success();
             return Result<void>::failure(
                 wms_error(MidiErrorCode::close_failure, "WMS session close failed", &error));
         }
@@ -457,6 +616,12 @@ struct WmsTransport::Impl {
     }
 
     Result<void> send_on_worker(const NativeMidiMessage& message) {
+        if (route_lost.load(std::memory_order_acquire)) {
+            return Result<void>::failure({MidiErrorCode::transport_disconnected,
+                                          "the WMS endpoint is no longer available; close and "
+                                          "reopen the route",
+                                          "WMS", std::nullopt});
+        }
         if (!transmit_connection || !transmit_group) {
             return Result<void>::failure(
                 {MidiErrorCode::invalid_state, "WMS output is not open", "WMS", std::nullopt});
@@ -520,7 +685,7 @@ MidiBackend WmsTransport::backend() const noexcept {
 }
 
 MidiTransportCapabilities WmsTransport::capabilities() const noexcept {
-    return {true, true, false, true, true};
+    return {true, true, true, true, true};
 }
 
 MidiTransportDiagnostics WmsTransport::diagnostics() const noexcept {
@@ -531,7 +696,14 @@ MidiTransportDiagnostics WmsTransport::diagnostics() const noexcept {
             impl_->worker_mta_apartment_observed.load(std::memory_order_acquire)};
 }
 
-TransportState WmsTransport::state() const noexcept { return lifecycle_.state(); }
+TransportState WmsTransport::state() const noexcept {
+    // A route whose endpoint went away while open is reported as failed until close().
+    const auto state = lifecycle_.state();
+    if (state == TransportState::open && impl_->route_lost.load(std::memory_order_acquire)) {
+        return TransportState::failed;
+    }
+    return state;
+}
 
 Result<std::vector<MidiEndpointDescriptor>> WmsTransport::enumerate() {
     return impl_->invoke([this] { return impl_->enumerate_on_worker(); });

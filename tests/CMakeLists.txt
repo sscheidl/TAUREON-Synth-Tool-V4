@@ -35,6 +35,7 @@ taureon_add_stage3_unit(stage3_transfer_unit unit/Stage3TransferTests.cpp)
 taureon_add_stage3_unit(stage3_large_sysex_unit unit/Stage3LargeSysexTests.cpp)
 taureon_add_stage3_unit(stage3_handle_growth_unit unit/Stage3HandleGrowthTests.cpp)
 taureon_add_stage3_unit(stage3_wms_receive_queue_unit unit/Stage3WmsReceiveQueueTests.cpp)
+taureon_add_stage3_unit(stage3_wms_endpoint_tracker_unit unit/Stage3WmsEndpointTrackerTests.cpp)
 set_tests_properties(stage3_large_sysex_unit PROPERTIES LABELS "stage3;unit;ci;large-data")
 
 if(TARGET taureon_winmm_transport)
