@@ -16,6 +16,7 @@
 #include <QEventLoop>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QStatusBar>
 
 #include <algorithm>
 #include <atomic>
@@ -232,6 +233,12 @@ struct ProductHost {
         auto* connect_button = window->findChild<QPushButton*>("connectButton");
         TAUREON_REQUIRE(backend_selector && receive && transmit && connect_button);
 
+        // MainWindow starts an Auto selection in its constructor and disables the
+        // backend selector until it ends. A change made before then is dropped by
+        // begin_backend_selection(), so the list would keep the Auto result. In the
+        // WinMM host the Auto request for WMS is refused by the factory, which left
+        // both route lists empty.
+        TAUREON_REQUIRE(process_until([&] { return backend_selector->isEnabled(); }));
         backend_selector->setCurrentIndex(
             backend == midi::MidiBackend::windows_midi_services ? 1 : 2);
         const bool listed = process_until([&] {
@@ -251,6 +258,10 @@ struct ProductHost {
                       << backend_selector->currentText().toStdString() << "\n";
             dump("Input routes", *receive);
             dump("Output routes", *transmit);
+            std::cerr << "Backend selector enabled: "
+                      << (backend_selector->isEnabled() ? "yes" : "no") << "\n"
+                      << "Status bar: " << window->statusBar()->currentMessage().toStdString()
+                      << "\n";
         }
         TAUREON_REQUIRE(listed);
         receive->setCurrentIndex(find_route(*receive, input_name));
