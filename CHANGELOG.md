@@ -6,6 +6,18 @@ All notable TAUREON V4 changes will be documented here.
 
 ### MIDI engine
 
+- Core (package 0.4.0, new header `taureon/core/midi/Ump.hpp`): one UMP packet-size
+  table for the capture session and the WMS transport; message type 0xA is two words, as
+  the specification says (it was three, so a SysEx7 packet after it was lost).
+- `SysExCaptureSession`: a WMS or external loss without a group taints every group (it
+  was ignored); complete channel and system messages that arrive outside a MIDI 1.0
+  SysEx frame are left out instead of being reported byte by byte as malformed frames,
+  while a status byte that breaks a frame is still reported; `open_frames()` and
+  `inside_frame()` show the frames still open.
+- `SysExStreamParser` and `SysEx7Assembler` limit one frame to 16 MiB by default (a
+  constructor argument changes it). A longer frame is reported once as malformed with
+  `resource_limit_exceeded` in its issue text, and its rest is skipped.
+
 - Package version 0.4.0: installed headers changed. `IMidiTransport` gains
   `send_controlled()` with `MidiSendControl` (stop token, optional parts and pause,
   progress callback) and `MidiTransportCapabilities::supports_send_control`;

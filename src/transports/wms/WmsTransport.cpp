@@ -1,6 +1,7 @@
 #include <taureon/transports/wms/WmsTransport.hpp>
 
 #include <taureon/core/midi/RouteResolver.hpp>
+#include <taureon/core/midi/Ump.hpp>
 
 #include <windows.h>
 #include <objbase.h>
@@ -515,12 +516,6 @@ struct WmsTransport::Impl {
         }
     }
 
-    static std::size_t ump_packet_word_count(const std::uint32_t first_word) noexcept {
-        constexpr std::size_t sizes[16]{1, 1, 1, 2, 2, 4, 1, 1,
-                                        2, 2, 3, 3, 4, 4, 4, 4};
-        return sizes[(first_word >> 28u) & 0x0Fu];
-    }
-
     Result<void> send_on_worker(const NativeMidiMessage& message) {
         if (!transmit_connection || !transmit_group) {
             return Result<void>::failure(
@@ -538,7 +533,7 @@ struct WmsTransport::Impl {
         }
         for (std::size_t offset = 0; offset < ump->words.size();) {
             const auto first_word = ump->words[offset];
-            const auto packet_size = ump_packet_word_count(first_word);
+            const auto packet_size = midi::ump_packet_word_count(first_word);
             if (offset + packet_size > ump->words.size()) {
                 return Result<void>::failure(
                     {MidiErrorCode::incomplete_data, "truncated UMP packet", "WMS",

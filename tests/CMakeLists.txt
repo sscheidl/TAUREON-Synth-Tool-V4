@@ -30,6 +30,7 @@ function(taureon_add_stage3_unit target source)
 endfunction()
 
 taureon_add_stage3_unit(stage3_midi_sysex_unit unit/Stage3MidiSysexTests.cpp)
+taureon_add_stage3_unit(stage3_capture_core_unit unit/Stage3CaptureCoreTests.cpp)
 taureon_add_stage3_unit(stage3_syx_file_unit unit/Stage3SyxFileTests.cpp)
 taureon_add_stage3_unit(stage3_transfer_unit unit/Stage3TransferTests.cpp)
 taureon_add_stage3_unit(stage3_transfer_control_unit unit/Stage3TransferControlTests.cpp)
