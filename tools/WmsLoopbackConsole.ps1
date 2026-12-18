@@ -34,8 +34,11 @@ function New-WmsLoopback {
     # The endpoint lines also end in a braced GUID, the device interface class. They are device
     # paths, so a line with a backslash is never the association id.
     $guid = '\{[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}'
-    $candidates = @($output | Where-Object { "$_" -notmatch '\\' -and "$_" -match $guid } |
-        ForEach-Object { [regex]::Match("$_", $guid).Value } | Select-Object -Unique)
+    # Every GUID on every candidate line counts: a line with two different GUIDs is as
+    # ambiguous as two lines, and taking only the first one could address another pair.
+    $candidates = @($output | Where-Object { "$_" -notmatch '\\' } |
+        ForEach-Object { [regex]::Matches("$_", $guid) | ForEach-Object { $_.Value } } |
+        Select-Object -Unique)
     if ($candidates.Count -ne 1) {
         throw ("The WMS loopback '$NameA' / '$NameB' was created, but its association id could not " +
             "be read from the console output. Find it with 'midi.exe loopback list' and remove it " +
