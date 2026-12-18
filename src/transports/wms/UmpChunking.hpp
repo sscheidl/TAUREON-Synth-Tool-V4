@@ -2,6 +2,13 @@
 
 #include <taureon/core/midi/Result.hpp>
 
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <stop_token>
+#include <utility>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -59,20 +66,40 @@ struct ChunkedSendOutcome {
     std::size_t total_words{};
     std::size_t transmissions{};
     bool complete{};
+    // The stop was requested before every part was handed over.
+    bool stopped{};
 };
 
-// Hands words to send_chunk one transmission at a time and stops at the first chunk it
-// refuses (returns false): sending the rest would only add to a message the device can
-// no longer complete. accepted_words counts what earlier calls took over; it does not
-// say the device received them. Input that cannot be split fails before send_chunk is
-// called. So does input that needs several transmissions when the caller cannot allow
-// that: Windows MIDI Services keeps the order of a scheduled message only within one
-// call, so a scheduled message must not be spread over several.
+// Optional pacing of one message (MidiSendControl in the transport's terms).
+struct ChunkPacing {
+    // Parts of at most this many words; 0 uses the connection's limit only. Never less
+    // than one whole packet of the largest size (four words).
+    std::size_t chunk_words{};
+    std::chrono::milliseconds delay{};
+    std::stop_token stop;
+    // Called with the words taken over so far, after each part.
+    std::function<void(std::size_t)> on_progress;
+};
+
+// Hands words to send_chunk one transmission at a time, paced as asked. It stops at the
+// first chunk send_chunk refuses (returns false): sending the rest would only add to a
+// message the device can no longer complete. A stop requested between parts ends the
+// transfer there (outcome.stopped). accepted_words counts what earlier calls took over;
+// it does not say the device received them. Input that cannot be split fails before
+// send_chunk is called. So does input that needs several transmissions when the caller
+// cannot allow that: Windows MIDI Services keeps the order of a scheduled message only
+// within one call, so a scheduled message must not be spread over several; pacing is
+// not applied to it.
 template <typename SendChunk>
-[[nodiscard]] Result<ChunkedSendOutcome> send_ump_in_chunks(
+[[nodiscard]] Result<ChunkedSendOutcome> send_ump_paced(
     const std::span<const std::uint32_t> words, const std::size_t max_words,
-    const bool allow_multiple_transmissions, SendChunk&& send_chunk) {
-    const auto chunks = chunk_ump_words(words, max_words);
+    const bool allow_multiple_transmissions, const ChunkPacing& pacing,
+    SendChunk&& send_chunk) {
+    std::size_t part_words = max_words;
+    if (allow_multiple_transmissions && pacing.chunk_words != 0) {
+        part_words = (std::min)(max_words, (std::max)(pacing.chunk_words, std::size_t{4}));
+    }
+    const auto chunks = chunk_ump_words(words, part_words);
     if (!chunks) return Result<ChunkedSendOutcome>::failure(chunks.error());
     if (chunks.value().size() > 1 && !allow_multiple_transmissions) {
         return Result<ChunkedSendOutcome>::failure(
@@ -85,12 +112,31 @@ template <typename SendChunk>
     ChunkedSendOutcome outcome;
     outcome.total_words = words.size();
     for (const auto chunk : chunks.value()) {
+        if (outcome.transmissions != 0 && pacing.delay.count() > 0) {
+            std::mutex mutex;
+            std::condition_variable_any wake;
+            std::unique_lock lock(mutex);
+            static_cast<void>(wake.wait_for(lock, pacing.stop, pacing.delay, [] { return false; }));
+        }
+        if (pacing.stop.stop_requested()) {
+            outcome.stopped = true;
+            return Result<ChunkedSendOutcome>::success(outcome);
+        }
         ++outcome.transmissions;
         if (!send_chunk(chunk)) return Result<ChunkedSendOutcome>::success(outcome);
         outcome.accepted_words += chunk.size();
+        if (pacing.on_progress) pacing.on_progress(outcome.accepted_words);
     }
     outcome.complete = true;
     return Result<ChunkedSendOutcome>::success(outcome);
+}
+
+template <typename SendChunk>
+[[nodiscard]] Result<ChunkedSendOutcome> send_ump_in_chunks(
+    const std::span<const std::uint32_t> words, const std::size_t max_words,
+    const bool allow_multiple_transmissions, SendChunk&& send_chunk) {
+    return send_ump_paced(words, max_words, allow_multiple_transmissions, ChunkPacing{},
+                          std::forward<SendChunk>(send_chunk));
 }
 
 // Names the flags of a Windows.Devices.Midi2.MidiSendMessageResults value (Preview 11).

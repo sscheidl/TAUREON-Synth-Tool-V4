@@ -125,10 +125,13 @@ the transfer is cancelled or its timeout expires; the transfer then ends as
 supports it: a stop aborts the long message with `midiOutReset`. With
 `TransferOptions::chunk_bytes` set, WinMM sends a SysEx as several long-message
 buffers in order, `chunk_delay` apart, and reports `current_message_bytes_sent` after
-each; a partly sent message never counts in `bytes_accepted`. WMS does not support
-send control yet, and an external transport inherits the interface default: there a
-stop is honoured only before a send starts, so a blocking `send()` can still extend
-`wait()` beyond the timeout.
+each; a partly sent message never counts in `bytes_accepted`. WMS supports it too: a
+message goes to the service in transmissions, and a stop ends it between two of them;
+with `chunk_bytes` the parts are about that size (never splitting a packet),
+`chunk_delay` apart, with progress after each. A part the service has taken over is not
+recalled. An external transport inherits the interface default: there a stop is
+honoured only before a send starts, so a blocking `send()` can still extend `wait()`
+beyond the timeout.
 
 A WMS message may exceed the connection's word limit per transmission; the transport
 splits it between whole UMP packets and submits the parts in order. If Windows MIDI

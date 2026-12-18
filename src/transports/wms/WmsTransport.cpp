@@ -517,7 +517,8 @@ struct WmsTransport::Impl {
         }
     }
 
-    Result<void> send_on_worker(const NativeMidiMessage& message) {
+    Result<void> send_on_worker(const NativeMidiMessage& message,
+                                const MidiSendControl* control = nullptr) {
         if (!transmit_connection || !transmit_group) {
             return Result<void>::failure(
                 {MidiErrorCode::invalid_state, "WMS output is not open", "WMS", std::nullopt});
@@ -566,9 +567,20 @@ struct WmsTransport::Impl {
                 timestamp != native::MidiClock::TimestampConstantSendImmediately();
             auto refused = native::MidiSendMessageResults{};
             std::optional<MidiError> raised;
-            const auto outcome = send_ump_in_chunks(
+            ChunkPacing pacing;
+            if (control != nullptr) {
+                pacing.chunk_words = control->chunk_bytes / sizeof(std::uint32_t);
+                pacing.delay = control->chunk_delay;
+                pacing.stop = control->stop;
+                if (control->on_progress) {
+                    pacing.on_progress = [control](const std::size_t words) {
+                        control->on_progress(words * sizeof(std::uint32_t));
+                    };
+                }
+            }
+            const auto outcome = send_ump_paced(
                 ump->words, transmit_connection.GetSupportedMaxMidiWordsPerTransmission(),
-                !scheduled, [&](const std::span<const std::uint32_t> chunk) {
+                !scheduled, pacing, [&](const std::span<const std::uint32_t> chunk) {
                     try {
                         // The parts are sent from the caller's storage: no allocation
                         // can fail between two transmissions of one message.
@@ -587,6 +599,12 @@ struct WmsTransport::Impl {
                     return false;
                 });
             if (!outcome) return Result<void>::failure(outcome.error());
+            if (outcome.value().stopped) {
+                return Result<void>::failure(
+                    {MidiErrorCode::transfer_cancelled,
+                     "WMS send cancelled" + describe_partial_send(outcome.value()), "WMS",
+                     std::nullopt});
+            }
             if (!outcome.value().complete) {
                 const auto progress = describe_partial_send(outcome.value());
                 if (raised) {
@@ -617,7 +635,7 @@ MidiBackend WmsTransport::backend() const noexcept {
 }
 
 MidiTransportCapabilities WmsTransport::capabilities() const noexcept {
-    return {true, true, false, true, true};
+    return {true, true, false, true, true, true};
 }
 
 MidiTransportDiagnostics WmsTransport::diagnostics() const noexcept {
@@ -663,6 +681,16 @@ Result<void> WmsTransport::close() {
     result = lifecycle_.complete_close();
     if (!result) lifecycle_.fail();
     return result;
+}
+
+Result<void> WmsTransport::send_controlled(const NativeMidiMessage& message,
+                                           const MidiSendControl& control) {
+    if (lifecycle_.state() != TransportState::open) {
+        return Result<void>::failure(
+            {MidiErrorCode::invalid_state, "WMS transport is not open", "WMS", std::nullopt});
+    }
+    return impl_->invoke(
+        [this, &message, &control] { return impl_->send_on_worker(message, &control); });
 }
 
 Result<void> WmsTransport::send(const NativeMidiMessage& message) {

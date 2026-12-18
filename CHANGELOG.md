@@ -6,6 +6,11 @@ All notable TAUREON V4 changes will be documented here.
 
 ### MIDI engine
 
+- WMS supports send control (`supports_send_control`): a stop or the transfer timeout
+  ends a message between two transmissions to the service, and `chunk_bytes` /
+  `chunk_delay` pace a large message in smaller parts with progress after each. A
+  scheduled message stays in one transmission and is not paced.
+
 - Package version 0.4.0: installed headers changed. `IMidiTransport` gains
   `send_controlled()` with `MidiSendControl` (stop token, optional parts and pause,
   progress callback) and `MidiTransportCapabilities::supports_send_control`;
