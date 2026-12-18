@@ -195,6 +195,8 @@ public:
             --input_close_failures;
             return MMSYSERR_ERROR;
         }
+        // Like WinMM, our own close is announced with MIM_CLOSE.
+        emit_input_close();
         input_open = false;
         return MMSYSERR_NOERROR;
     }
@@ -202,6 +204,7 @@ public:
     MMRESULT open_output(HMIDIOUT& handle, UINT index, DWORD_PTR callback,
                          DWORD_PTR instance) override {
         if (index != 0) return MMSYSERR_BADDEVICEID;
+        ++output_opens;
         output_handle = reinterpret_cast<HMIDIOUT>(static_cast<std::uintptr_t>(0x3102));
         output_callback = callback;
         output_instance = instance;
@@ -213,6 +216,7 @@ public:
     MMRESULT send_short(HMIDIOUT handle, DWORD message) override {
         if (!output_open || handle != output_handle) return MMSYSERR_INVALHANDLE;
         if (fail_short_send) return MMSYSERR_ERROR;
+        if (short_send_result != MMSYSERR_NOERROR) return short_send_result;
         {
             std::unique_lock lock(block_mutex);
             if (block_next_short) {
@@ -280,8 +284,20 @@ public:
     MMRESULT close_output(HMIDIOUT handle) override {
         events.emplace_back("close-output");
         if (!output_open || handle != output_handle) return MMSYSERR_INVALHANDLE;
+        emit_output_close();
         output_open = false;
         return MMSYSERR_NOERROR;
+    }
+
+    // What a driver sends when the device goes away, or after our own close.
+    void emit_input_close() {
+        reinterpret_cast<InputCallback>(input_callback)(input_handle, MIM_CLOSE, input_instance,
+                                                        0, 0);
+    }
+
+    void emit_output_close() {
+        reinterpret_cast<OutputCallback>(output_callback)(output_handle, MOM_CLOSE,
+                                                          output_instance, 0, 0);
     }
 
     void emit_short(const DWORD message, const DWORD timestamp) {
@@ -385,6 +401,8 @@ public:
     bool output_open{};
     bool fail_short_send{};
     bool fail_long_send{};
+    MMRESULT short_send_result{MMSYSERR_NOERROR};
+    int output_opens{};
     bool fail_output_reset{};
     WinmmInputPool pool{};
     bool reset_returns_pending_long{true};
@@ -1639,6 +1657,195 @@ void transfer_timeout_aborts_a_winmm_long_message() {
     TAUREON_REQUIRE(transport->close());
 }
 
+// Issue #35: a route that goes away while open.
+class EndpointRecorder {
+public:
+    void consume(const EndpointChange& change) {
+        {
+            std::scoped_lock lock(mutex_);
+            changes_.push_back(change);
+        }
+        changed_.notify_all();
+    }
+    bool wait_for(const std::size_t count) {
+        std::unique_lock lock(mutex_);
+        return changed_.wait_for(lock, std::chrono::seconds(5),
+                                 [&] { return changes_.size() >= count; });
+    }
+    std::vector<EndpointChange> changes() const {
+        std::scoped_lock lock(mutex_);
+        return changes_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::condition_variable changed_;
+    std::vector<EndpointChange> changes_;
+};
+
+void an_output_that_goes_away_fails_the_route_once() {
+    auto api = std::make_shared<RealtimeApi>();
+    EndpointRecorder recorder;
+    auto transport = WinmmTransportTestAccess::create(api);
+    transport->set_endpoint_change_handler(
+        [&](const EndpointChange& change) { recorder.consume(change); });
+    AtExit cleanup{[&] { static_cast<void>(transport->close()); }};
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open(both_routes(endpoints.value())));
+    TAUREON_REQUIRE(transport->state() == TransportState::open);
+
+    api->emit_output_close();
+    TAUREON_REQUIRE(recorder.wait_for(1));
+    api->emit_output_close(); // a second notice changes nothing
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const auto changes = recorder.changes();
+    TAUREON_REQUIRE(changes.size() == 1);
+    TAUREON_REQUIRE(changes.front().kind == EndpointChangeKind::selected_route_unavailable);
+    TAUREON_REQUIRE(changes.front().identity == endpoints.value()[1].identity);
+    TAUREON_REQUIRE(transport->state() == TransportState::failed);
+
+    const auto sent = transport->send(
+        {MidiBackend::winmm, Midi1NativeMessage{{0x90, 0x40, 0x10}}, std::nullopt});
+    TAUREON_REQUIRE(!sent);
+    TAUREON_REQUIRE(sent.error().code == MidiErrorCode::transport_disconnected);
+    TAUREON_REQUIRE(api->short_messages.empty());
+    // Nothing is reopened on its own.
+    TAUREON_REQUIRE(api->output_opens == 1);
+
+    TAUREON_REQUIRE(transport->close());
+    TAUREON_REQUIRE(transport->state() == TransportState::closed);
+    // A deliberate reopen works and reports nothing stale.
+    TAUREON_REQUIRE(transport->open(both_routes(endpoints.value())));
+    TAUREON_REQUIRE(transport->state() == TransportState::open);
+    TAUREON_REQUIRE(transport->send(
+        {MidiBackend::winmm, Midi1NativeMessage{{0x90, 0x40, 0x10}}, std::nullopt}));
+    TAUREON_REQUIRE(transport->close());
+    TAUREON_REQUIRE(recorder.changes().size() == 1);
+}
+
+void an_input_that_goes_away_fails_the_route_once() {
+    auto api = std::make_shared<RealtimeApi>();
+    EndpointRecorder recorder;
+    auto transport = WinmmTransportTestAccess::create(api);
+    transport->set_endpoint_change_handler(
+        [&](const EndpointChange& change) { recorder.consume(change); });
+    AtExit cleanup{[&] { static_cast<void>(transport->close()); }};
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open({endpoints.value()[0].identity, std::nullopt}));
+
+    api->emit_input_close();
+    TAUREON_REQUIRE(recorder.wait_for(1));
+    const auto changes = recorder.changes();
+    TAUREON_REQUIRE(changes.size() == 1);
+    TAUREON_REQUIRE(changes.front().kind == EndpointChangeKind::selected_route_unavailable);
+    TAUREON_REQUIRE(changes.front().identity == endpoints.value()[0].identity);
+    TAUREON_REQUIRE(transport->state() == TransportState::failed);
+    TAUREON_REQUIRE(transport->close());
+}
+
+// Our own close makes WinMM send MIM_CLOSE and MOM_CLOSE (the fake does too): that is
+// not a lost route.
+void an_own_close_is_not_a_lost_route() {
+    auto api = std::make_shared<RealtimeApi>();
+    EndpointRecorder recorder;
+    auto transport = WinmmTransportTestAccess::create(api);
+    transport->set_endpoint_change_handler(
+        [&](const EndpointChange& change) { recorder.consume(change); });
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open(both_routes(endpoints.value())));
+    TAUREON_REQUIRE(transport->close());
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    TAUREON_REQUIRE(recorder.changes().empty());
+    TAUREON_REQUIRE(transport->state() == TransportState::closed);
+}
+
+// A send result that names a removed device marks the route lost as well.
+void a_removed_device_result_fails_the_route() {
+    auto api = std::make_shared<RealtimeApi>();
+    EndpointRecorder recorder;
+    auto transport = WinmmTransportTestAccess::create(api);
+    transport->set_endpoint_change_handler(
+        [&](const EndpointChange& change) { recorder.consume(change); });
+    AtExit cleanup{[&] { static_cast<void>(transport->close()); }};
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open({std::nullopt, endpoints.value()[1].identity}));
+    api->short_send_result = MMSYSERR_NODRIVER;
+    const auto sent = transport->send(
+        {MidiBackend::winmm, Midi1NativeMessage{{0x90, 0x40, 0x10}}, std::nullopt});
+    TAUREON_REQUIRE(!sent);
+    TAUREON_REQUIRE(sent.error().code == MidiErrorCode::transport_disconnected);
+    TAUREON_REQUIRE(sent.error().native_code == static_cast<std::int64_t>(MMSYSERR_NODRIVER));
+    TAUREON_REQUIRE(recorder.wait_for(1));
+    TAUREON_REQUIRE(recorder.changes().front().kind ==
+                    EndpointChangeKind::selected_route_unavailable);
+    TAUREON_REQUIRE(transport->state() == TransportState::failed);
+    api->short_send_result = MMSYSERR_NOERROR;
+    TAUREON_REQUIRE(transport->close());
+}
+
+// A long message that is out when the output goes away ends at once.
+void a_long_send_ends_when_the_output_goes_away() {
+    auto api = std::make_shared<RealtimeApi>();
+    auto transport = WinmmTransportTestAccess::create(api);
+    Result<void> sent = Result<void>::success();
+    std::thread sender;
+    AtExit cleanup{[&] {
+        api->defer_long_completions(false);
+        api->complete_pending_long();
+        if (sender.joinable()) sender.join();
+        static_cast<void>(transport->close());
+    }};
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open({std::nullopt, endpoints.value()[1].identity}));
+    api->defer_long_completions(true);
+    sender = std::thread([&] {
+        sent = transport->send(
+            {MidiBackend::winmm, Midi1NativeMessage{patterned_sysex(65536)}, std::nullopt});
+    });
+    TAUREON_REQUIRE(api->wait_until_long_is_pending());
+    const auto lost_at = std::chrono::steady_clock::now();
+    api->emit_output_close();
+    sender.join();
+    TAUREON_REQUIRE(std::chrono::steady_clock::now() - lost_at < std::chrono::seconds(2));
+    TAUREON_REQUIRE(!sent);
+    TAUREON_REQUIRE(sent.error().code == MidiErrorCode::transport_disconnected);
+    TAUREON_REQUIRE(transport->diagnostics().transmitted_messages == 0);
+    TAUREON_REQUIRE(transport->state() == TransportState::failed);
+}
+
+// A running transfer stops with an error after the route goes away.
+void a_transfer_stops_when_the_route_goes_away() {
+    auto api = std::make_shared<RealtimeApi>();
+    auto transport = WinmmTransportTestAccess::create(api);
+    AtExit cleanup{[&] { static_cast<void>(transport->close()); }};
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open({std::nullopt, endpoints.value()[1].identity}));
+
+    std::vector<NativeMidiMessage> messages;
+    for (std::uint8_t note = 0; note < 3; ++note) {
+        messages.push_back({MidiBackend::winmm, Midi1NativeMessage{{0x90, note, 0x40}}, std::nullopt});
+    }
+    taureon::transfer::TransferEngine engine(*transport);
+    taureon::transfer::TransferOptions options;
+    options.inter_message_delay = std::chrono::milliseconds(100);
+    TAUREON_REQUIRE(engine.start(std::move(messages), options,
+                                 [&](const taureon::transfer::TransferProgress& progress) {
+                                     if (progress.messages_accepted == 1) api->emit_output_close();
+                                 }));
+    const auto result = engine.wait();
+    TAUREON_REQUIRE(result.state == taureon::transfer::TransferState::failed);
+    TAUREON_REQUIRE(result.error &&
+                    result.error->code == MidiErrorCode::transport_disconnected);
+    TAUREON_REQUIRE(result.progress.messages_accepted == 1);
+    TAUREON_REQUIRE(api->short_messages.size() == 1);
+}
+
 } // namespace
 
 int main() {
@@ -1671,5 +1878,11 @@ int main() {
         a_stop_between_parts_sends_nothing_more();
         parts_are_paced_by_the_chunk_delay();
         transfer_timeout_aborts_a_winmm_long_message();
+        an_output_that_goes_away_fails_the_route_once();
+        an_input_that_goes_away_fails_the_route_once();
+        an_own_close_is_not_a_lost_route();
+        a_removed_device_result_fails_the_route();
+        a_long_send_ends_when_the_output_goes_away();
+        a_transfer_stops_when_the_route_goes_away();
     });
 }

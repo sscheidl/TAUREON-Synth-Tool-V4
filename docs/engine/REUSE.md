@@ -130,6 +130,17 @@ send control yet, and an external transport inherits the interface default: ther
 stop is honoured only before a send starts, so a blocking `send()` can still extend
 `wait()` beyond the timeout.
 
+A WMS message may exceed the connection's word limit per transmission; the transport
+splits it between whole UMP packets and submits the parts in order. If Windows MIDI
+Services refuses a part, the rest is not sent and `send()` fails with the refusal and
+the number of words earlier parts had handed over; the device may then hold a partial
+message, and the transport never resends on its own. Parts are submitted without pacing,
+so a large transfer can be refused with `BufferFull` when the service's send buffer
+fills. A message that carries an explicit `wms-native-ticks` timestamp must fit one
+transmission; a larger one fails with `unsupported_capability` before anything is sent,
+because the service orders a scheduled message only within one call. UMP message type
+0xA is two words.
+
 ## Current capability boundary
 
 - MIDI 1.0 parsing includes polyphonic key pressure (Poly AT), channel pressure,
@@ -156,6 +167,15 @@ stop is honoured only before a send starts, so a blocking `send()` can still ext
 caller thread. Never call a control method, destroy the transport, throw, or wait
 for its worker from a handler. Replacement/clearing is not a callback join: an
 already-copied handler can still run.
+
+A WinMM route that goes away while open, announced by `MIM_CLOSE`/`MOM_CLOSE` without a
+`close()` or by a send result that names a removed device (`MMSYSERR_NODRIVER`,
+`MIDIERR_NODEVICE`, `MMSYSERR_BADDEVICEID`), is reported once per route as
+`selected_route_unavailable` on the endpoint handler. From then on `state()` is `failed`
+and every send fails with `transport_disconnected`, including a long message that is out
+at that moment; `close()` still works, and a later `open()` starts afresh. The transport
+never reopens a route or chooses another one. WinMM reports no other endpoint changes
+(no polling), so `supports_endpoint_notifications` stays false.
 
 WinMM has the stronger reusable-backend contract documented in its public header:
 queued callbacks may be delivered while `close()` is running, but no application

@@ -6,6 +6,12 @@ All notable TAUREON V4 changes will be documented here.
 
 ### MIDI engine
 
+- WinMM: a route that goes away while open (MIM_CLOSE/MOM_CLOSE without `close()`, or
+  a send result naming a removed device) is reported once as `selected_route_unavailable`;
+  `state()` becomes `failed`, sends fail with `transport_disconnected` (a long message
+  that is out ends at once), and a running transfer stops. Nothing is reopened
+  automatically. Covered by fake-driver tests; whether real drivers send these messages
+  on unplug is not validated.
 - Core (package 0.4.0, new header `taureon/core/midi/Ump.hpp`): one UMP packet-size
   table for the capture session and the WMS transport; message type 0xA is two words, as
   the specification says (it was three, so a SysEx7 packet after it was lost).
@@ -52,6 +58,22 @@ All notable TAUREON V4 changes will be documented here.
   long data waiting for the worker is limited to 16 MiB; beyond that, and when a buffer
   cannot be copied, the stream carries an ordered loss marker. Covered by fake-driver
   tests; not validated on MIDI hardware.
+- WMS: a message larger than the connection's limit per transmission (684 words in
+  Preview 11, about 2 KB of SysEx) is now handed to Windows MIDI Services in several
+  calls, split between whole UMP packets, instead of being rejected whole. The limit is
+  read from the connection. The first refused call stops the transfer and `send()`
+  fails, naming the refusal (for example `BufferFull`) and how many words earlier calls
+  had accepted; accepted is not the same as delivered. The parts are sent without
+  pacing, so a large transfer can fail at the service's send buffer. A message with an
+  explicit WMS timestamp must fit one transmission and is otherwise rejected before
+  anything is sent, because the service keeps packet order only within one call.
+- WMS: UMP message type 0xA is validated as the two-word packet the specification
+  defines (it was treated as three words), so a packet that follows it is now checked
+  at its real boundary, including the route-group check.
+- An opt-in local loopback check (`stage3_local_wms_large_sysex`) sends a 64 KiB SysEx
+  between two transports. The WMS transport compiles in CI with WMS enabled; it has not
+  been run against Windows MIDI Services there, the loopback check has not been run,
+  and hardware is not validated.
 
 ### Diagnostics
 

@@ -8,6 +8,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'WmsLoopbackConsole.ps1')
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
 # The In-box Preview 10 installer places midi.exe in Tools; RC4 used Tools\Console.
@@ -41,14 +42,9 @@ function Remove-ActiveLoopback {
 }
 
 function New-TemporaryLoopback {
-    $script:activeAssociation = [guid]::NewGuid().ToString('B')
     $uniqueIdentifier = "taureon-stage1-$([guid]::NewGuid().ToString('N'))"
-    & $midiConsole loopback create --name-a $nameA --name-b $nameB `
-        --association-id $script:activeAssociation --unique-identifier $uniqueIdentifier
-    if ($LASTEXITCODE -ne 0) {
-        $script:activeAssociation = $null
-        throw 'Failed to create the temporary WMS loopback pair.'
-    }
+    $script:activeAssociation = New-WmsLoopback -Console $midiConsole `
+        -NameA $nameA -NameB $nameB -UniqueIdentifier $uniqueIdentifier
 }
 
 function Get-ExactPairInspection {
