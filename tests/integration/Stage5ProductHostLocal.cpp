@@ -234,9 +234,25 @@ struct ProductHost {
 
         backend_selector->setCurrentIndex(
             backend == midi::MidiBackend::windows_midi_services ? 1 : 2);
-        TAUREON_REQUIRE(process_until([&] {
+        const bool listed = process_until([&] {
             return find_route(*receive, input_name) > 0 && find_route(*transmit, output_name) > 0;
-        }));
+        });
+        if (!listed) {
+            // Say what the lists held, so a missing or renamed route can be told apart.
+            const auto dump = [](const char* label, const QComboBox& selector) {
+                std::cerr << label << " (" << selector.count() << " entries):\n";
+                for (int index = 0; index < selector.count(); ++index) {
+                    std::cerr << "  [" << index << "] "
+                              << selector.itemText(index).toStdString() << "\n";
+                }
+            };
+            std::cerr << "Expected input containing '" << input_name << "' and output containing '"
+                      << output_name << "' on backend "
+                      << backend_selector->currentText().toStdString() << "\n";
+            dump("Input routes", *receive);
+            dump("Output routes", *transmit);
+        }
+        TAUREON_REQUIRE(listed);
         receive->setCurrentIndex(find_route(*receive, input_name));
         transmit->setCurrentIndex(find_route(*transmit, output_name));
         TAUREON_REQUIRE(connect_button->isEnabled());
