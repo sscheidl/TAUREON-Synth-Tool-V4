@@ -6,6 +6,23 @@ All notable TAUREON V4 changes will be documented here.
 
 ### MIDI engine
 
+- WinMM: a route that goes away while open (MIM_CLOSE/MOM_CLOSE without `close()`, or
+  a send result naming a removed device) is reported once as `selected_route_unavailable`;
+  `state()` becomes `failed`, sends fail with `transport_disconnected` (a long message
+  that is out ends at once), and a running transfer stops. Nothing is reopened
+  automatically. Covered by fake-driver tests; whether real drivers send these messages
+  on unplug is not validated.
+- Core (package 0.4.0, new header `taureon/core/midi/Ump.hpp`): one UMP packet-size
+  table for the capture session and the WMS transport; message type 0xA is two words, as
+  the specification says (it was three, so a SysEx7 packet after it was lost).
+- `SysExCaptureSession`: a WMS or external loss without a group taints every group (it
+  was ignored); complete channel and system messages that arrive outside a MIDI 1.0
+  SysEx frame are left out instead of being reported byte by byte as malformed frames,
+  while a status byte that breaks a frame is still reported; `open_frames()` and
+  `inside_frame()` show the frames still open.
+- `SysExStreamParser` and `SysEx7Assembler` limit one frame to 16 MiB by default (a
+  constructor argument changes it). A longer frame is reported once as malformed with
+  `resource_limit_exceeded` in its issue text, and its rest is skipped.
 - WMS supports send control (`supports_send_control`): a stop or the transfer timeout
   ends a message between two transmissions to the service, and `chunk_bytes` /
   `chunk_delay` pace a large message in smaller parts with progress after each. A

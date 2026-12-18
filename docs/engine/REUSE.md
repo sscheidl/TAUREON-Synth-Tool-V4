@@ -151,7 +151,9 @@ because the service orders a scheduled message only within one call. UMP message
   authoritative.
 - UMP words can be carried without lossy flattening; generic MIDI 1.0 SysEx
   can be converted to/from UMP SysEx7 byte-exactly.
-- SysEx capture reports incomplete, malformed, and known-loss-affected frames;
+- SysEx capture reports incomplete, malformed, and known-loss-affected frames; a
+  frame is limited to 16 MiB by default; channel and system messages outside a MIDI 1.0
+  frame are not reported; a loss without a group taints every UMP group;
   transfer supports ordered submission, pacing, progress, and cancellation.
 - MIDI 2.0 Channel Voice semantics, SysEx8, MIDI-CI, and MPE zone/note-state
   interpretation are **not** implemented by this package.
@@ -168,6 +170,15 @@ because the service orders a scheduled message only within one call. UMP message
 caller thread. Never call a control method, destroy the transport, throw, or wait
 for its worker from a handler. Replacement/clearing is not a callback join: an
 already-copied handler can still run.
+
+A WinMM route that goes away while open, announced by `MIM_CLOSE`/`MOM_CLOSE` without a
+`close()` or by a send result that names a removed device (`MMSYSERR_NODRIVER`,
+`MIDIERR_NODEVICE`, `MMSYSERR_BADDEVICEID`), is reported once per route as
+`selected_route_unavailable` on the endpoint handler. From then on `state()` is `failed`
+and every send fails with `transport_disconnected`, including a long message that is out
+at that moment; `close()` still works, and a later `open()` starts afresh. The transport
+never reopens a route or chooses another one. WinMM reports no other endpoint changes
+(no polling), so `supports_endpoint_notifications` stays false.
 
 WinMM has the stronger reusable-backend contract documented in its public header:
 queued callbacks may be delivered while `close()` is running, but no application
