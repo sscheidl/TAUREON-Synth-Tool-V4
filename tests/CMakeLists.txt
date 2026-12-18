@@ -5,6 +5,13 @@ add_test(NAME wms_dependency_pin_configure
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/WmsDependencyPinTests.cmake")
 set_tests_properties(wms_dependency_pin_configure PROPERTIES LABELS "unit;ci;wms")
 
+add_test(NAME engine_header_version_check
+    COMMAND "${CMAKE_COMMAND}"
+        "-DTAUREON_SOURCE_ROOT=${PROJECT_SOURCE_DIR}"
+        "-DTAUREON_TEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/engine-header-version-check"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EngineHeaderVersionCheckTests.cmake")
+set_tests_properties(engine_header_version_check PROPERTIES LABELS "unit;ci")
+
 add_executable(stage2_core_tests unit/Stage2CoreTests.cpp)
 target_include_directories(stage2_core_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(stage2_core_tests PRIVATE taureon_midi_engine_testing)
@@ -30,10 +37,16 @@ function(taureon_add_stage3_unit target source)
 endfunction()
 
 taureon_add_stage3_unit(stage3_midi_sysex_unit unit/Stage3MidiSysexTests.cpp)
+taureon_add_stage3_unit(stage3_capture_core_unit unit/Stage3CaptureCoreTests.cpp)
 taureon_add_stage3_unit(stage3_syx_file_unit unit/Stage3SyxFileTests.cpp)
 taureon_add_stage3_unit(stage3_transfer_unit unit/Stage3TransferTests.cpp)
+taureon_add_stage3_unit(stage3_transfer_control_unit unit/Stage3TransferControlTests.cpp)
 taureon_add_stage3_unit(stage3_large_sysex_unit unit/Stage3LargeSysexTests.cpp)
 taureon_add_stage3_unit(stage3_handle_growth_unit unit/Stage3HandleGrowthTests.cpp)
+taureon_add_stage3_unit(stage3_ump_chunking_unit unit/Stage3UmpChunkingTests.cpp)
+taureon_add_stage3_unit(stage3_wms_receive_queue_unit unit/Stage3WmsReceiveQueueTests.cpp)
+taureon_add_stage3_unit(stage3_wms_endpoint_tracker_unit unit/Stage3WmsEndpointTrackerTests.cpp)
+taureon_add_stage3_unit(stage3_wms_routes_unit unit/Stage3WmsRoutesTests.cpp)
 set_tests_properties(stage3_large_sysex_unit PROPERTIES LABELS "stage3;unit;ci;large-data")
 
 if(TARGET taureon_winmm_transport)

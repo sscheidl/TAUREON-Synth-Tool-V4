@@ -26,7 +26,9 @@ FakeMidiTransport::FakeMidiTransport(const MidiBackend backend,
 MidiBackend FakeMidiTransport::backend() const noexcept { return backend_; }
 
 MidiTransportCapabilities FakeMidiTransport::capabilities() const noexcept {
-    return {true, true, true, true, backend_ == MidiBackend::windows_midi_services};
+    std::scoped_lock lock(mutex_);
+    return {true, true, true, true, backend_ == MidiBackend::windows_midi_services,
+            static_cast<bool>(controlled_send_hook_)};
 }
 
 MidiTransportDiagnostics FakeMidiTransport::diagnostics() const noexcept {
@@ -100,6 +102,42 @@ Result<void> FakeMidiTransport::close() {
         connection_ = {};
     }
     return lifecycle_.complete_close();
+}
+
+Result<void> FakeMidiTransport::send_controlled(const NativeMidiMessage& message,
+                                               const MidiSendControl& control) {
+    std::function<Result<void>(const NativeMidiMessage&, const MidiSendControl&)> hook;
+    MidiMessageHandler handler;
+    {
+        std::scoped_lock lock(mutex_);
+        hook = controlled_send_hook_;
+        if (hook) {
+            if (lifecycle_.state() != TransportState::open) {
+                return Result<void>::failure(
+                    {MidiErrorCode::invalid_state, "transport is not open", {}, std::nullopt});
+            }
+            if (message.backend != backend_) {
+                return Result<void>::failure({MidiErrorCode::unsupported_capability,
+                                              "message backend mismatch", {}, std::nullopt});
+            }
+            handler = message_handler_;
+        }
+    }
+    if (!hook) return IMidiTransport::send_controlled(message, control);
+    const auto result = hook(message, control);
+    if (!result) return result;
+    {
+        std::scoped_lock lock(mutex_);
+        ++diagnostics_.transmitted_messages;
+    }
+    if (handler) handler(message);
+    return Result<void>::success();
+}
+
+void FakeMidiTransport::set_controlled_send_hook(
+    std::function<Result<void>(const NativeMidiMessage&, const MidiSendControl&)> hook) {
+    std::scoped_lock lock(mutex_);
+    controlled_send_hook_ = std::move(hook);
 }
 
 Result<void> FakeMidiTransport::send(const NativeMidiMessage& message) {
