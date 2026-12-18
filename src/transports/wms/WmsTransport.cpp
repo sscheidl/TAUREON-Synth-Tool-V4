@@ -1,5 +1,6 @@
 #include <taureon/transports/wms/WmsTransport.hpp>
 
+#include "WmsReceiveQueue.hpp"
 #include <taureon/core/midi/RouteResolver.hpp>
 
 #include <windows.h>
@@ -11,7 +12,6 @@
 #include <winrt/Windows.Devices.Midi2.Enumeration.h>
 
 #include <algorithm>
-#include <bitset>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -86,14 +86,6 @@ MidiError resolution_error(const RouteResolutionStatus status) {
 } // namespace
 
 struct WmsTransport::Impl {
-    struct CallbackGate {
-        std::mutex mutex;
-        Impl* target{};
-        std::atomic<bool> accepting{false};
-        std::atomic<std::uint64_t> native_callbacks{0};
-        std::atomic<std::uint64_t> late_callbacks{0};
-    };
-
     struct ConnectionState {
         std::string endpoint_id;
         native::MidiEndpointConnection connection{nullptr};
@@ -103,12 +95,8 @@ struct WmsTransport::Impl {
     std::mutex queue_mutex;
     std::condition_variable queue_changed;
     std::deque<std::function<void()>> commands;
-    std::deque<MidiStreamEvent> received_messages;
-    std::bitset<16> queued_group_overflow_markers;
-    bool queued_ungrouped_overflow_marker{};
     bool stopping{};
     bool startup_complete{};
-    std::thread worker;
 
     bool apartment_initialized{};
     std::optional<MidiError> startup_error;
@@ -116,12 +104,11 @@ struct WmsTransport::Impl {
     std::vector<ConnectionState> connections;
     native::MidiEndpointConnection transmit_connection{nullptr};
     std::optional<std::uint8_t> transmit_group;
-    std::shared_ptr<CallbackGate> callback_gate{std::make_shared<CallbackGate>()};
+    // Shared with the MessageReceived handlers, which can outlive a connection and even
+    // this object; the queue rejects them once their session is closed.
+    std::shared_ptr<WmsReceiveQueue> receive_queue;
     std::atomic<std::uint64_t> delivered_messages{0};
     std::atomic<std::uint64_t> transmitted_messages{0};
-    std::atomic<std::uint64_t> dropped_messages{0};
-    std::atomic<std::uint64_t> queue_high_water_mark{0};
-    std::atomic<std::uint64_t> next_stream_sequence{0};
     std::atomic<bool> worker_mta_apartment_observed{false};
 
     std::mutex handler_mutex;
@@ -129,18 +116,19 @@ struct WmsTransport::Impl {
     MidiStreamEventHandler stream_event_handler;
     EndpointChangeHandler endpoint_handler;
 
-    Impl() : worker([this] { worker_main(); }) {
-        callback_gate->target = this;
+    // Declared last: the thread starts in the constructor and uses every member above.
+    std::thread worker;
+
+    Impl()
+        : receive_queue(std::make_shared<WmsReceiveQueue>([this] { wake_worker(); })),
+          worker([this] { worker_main(); }) {
         std::unique_lock lock(queue_mutex);
         queue_changed.wait(lock, [this] { return startup_complete; });
     }
 
     ~Impl() {
         static_cast<void>(invoke([this] { return close_on_worker(); }));
-        {
-            std::scoped_lock lock(callback_gate->mutex);
-            callback_gate->target = nullptr;
-        }
+        receive_queue->close_session();
         {
             std::scoped_lock lock(queue_mutex);
             stopping = true;
@@ -149,44 +137,10 @@ struct WmsTransport::Impl {
         if (worker.joinable()) worker.join();
     }
 
-    void enqueue_received(NativeMidiMessage message) {
-        std::scoped_lock lock(queue_mutex);
-        constexpr std::size_t receive_capacity = 1024;
-        if (received_messages.size() >= receive_capacity) {
-            ++dropped_messages;
-            std::optional<std::uint8_t> group;
-            if (const auto* ump = std::get_if<UmpNativeMessage>(&message.data);
-                ump != nullptr && !ump->words.empty()) {
-                group = static_cast<std::uint8_t>((ump->words.front() >> 24u) & 0x0fu);
-            }
-            const bool already_marked = group ? queued_group_overflow_markers.test(*group) :
-                                                queued_ungrouped_overflow_marker;
-            if (!already_marked) {
-                if (group) queued_group_overflow_markers.set(*group);
-                else queued_ungrouped_overflow_marker = true;
-                received_messages.push_back(
-                    {next_stream_sequence.fetch_add(1, std::memory_order_relaxed),
-                     MidiDataLossEvent{MidiBackend::windows_midi_services,
-                                       MidiDataLossReason::queue_overflow, true, group,
-                                       "WMS receive queue overflow", std::nullopt}});
-            }
-            return;
-        }
-        received_messages.push_back(
-            {next_stream_sequence.fetch_add(1, std::memory_order_relaxed), std::move(message)});
-        const auto depth = static_cast<std::uint64_t>(received_messages.size());
-        auto high_water = queue_high_water_mark.load(std::memory_order_relaxed);
-        while (depth > high_water &&
-               !queue_high_water_mark.compare_exchange_weak(
-                   high_water, depth, std::memory_order_relaxed)) {}
+    // Called by the receive queue, outside its lock, after an event was added.
+    void wake_worker() {
+        { std::scoped_lock lock(queue_mutex); }
         queue_changed.notify_one();
-    }
-
-    void record_dequeued_loss_marker(const MidiStreamEvent& event) {
-        const auto* loss = std::get_if<MidiDataLossEvent>(&event.payload);
-        if (loss == nullptr || loss->reason != MidiDataLossReason::queue_overflow) return;
-        if (loss->group) queued_group_overflow_markers.reset(*loss->group);
-        else queued_ungrouped_overflow_marker = false;
     }
 
     void process_received(MidiStreamEvent event) {
@@ -279,15 +233,13 @@ struct WmsTransport::Impl {
             {
                 std::unique_lock lock(queue_mutex);
                 queue_changed.wait(lock, [this] {
-                    return stopping || !commands.empty() || !received_messages.empty();
+                    return stopping || !commands.empty() || receive_queue->has_events();
                 });
                 if (!commands.empty()) {
                     command = std::move(commands.front());
                     commands.pop_front();
-                } else if (!received_messages.empty()) {
-                    received = std::move(received_messages.front());
-                    received_messages.pop_front();
-                    record_dequeued_loss_marker(*received);
+                } else if (auto event = receive_queue->pop()) {
+                    received = std::move(event);
                 } else if (stopping) {
                     break;
                 }
@@ -413,21 +365,19 @@ struct WmsTransport::Impl {
         if (!tx) return tx;
 
         try {
+            // Accept from the start: messages begin to flow at Open().
+            const auto receive_session = receive_queue->open_session();
             session = native::MidiSession::Create(L"TAUREON V4 WMS transport");
             for (const auto& endpoint_id : endpoint_ids) {
                 auto connection = session.CreateEndpointConnection(winrt::to_hstring(endpoint_id));
                 winrt::event_token receive_token{};
                 if (receive_endpoint_id && endpoint_id == *receive_endpoint_id) {
-                    const auto gate = callback_gate;
+                    const auto queue = receive_queue;
                     const auto selected_group = *receive_group;
                     receive_token = connection.MessageReceived(
-                        [gate, selected_group](native::IMidiMessageReceivedEventSource const&,
-                                               native::MidiMessageReceivedEventArgs const& args) {
-                            ++gate->native_callbacks;
-                            if (!gate->accepting.load(std::memory_order_acquire)) {
-                                ++gate->late_callbacks;
-                                return;
-                            }
+                        [queue, receive_session, selected_group](
+                            native::IMidiMessageReceivedEventSource const&,
+                            native::MidiMessageReceivedEventArgs const& args) {
                             try {
                                 const auto packet = args.GetMessagePacket();
                                 const auto native_words = packet.GetAllWords();
@@ -440,20 +390,13 @@ struct WmsTransport::Impl {
                                     ((words.front() >> 24u) & 0x0Fu) != selected_group) {
                                     return;
                                 }
-                                NativeMidiMessage message{
-                                    MidiBackend::windows_midi_services,
-                                    UmpNativeMessage{std::move(words)},
-                                    MidiTimestamp{args.Timestamp(), "wms-native-ticks"}};
-                                std::scoped_lock lock(gate->mutex);
-                                if (!gate->accepting.load(std::memory_order_acquire) ||
-                                    gate->target == nullptr) {
-                                    ++gate->late_callbacks;
-                                    return;
-                                }
-                                gate->target->enqueue_received(std::move(message));
+                                static_cast<void>(
+                                    queue->offer(receive_session, std::move(words), args.Timestamp()));
                             } catch (...) {
-                                std::scoped_lock lock(gate->mutex);
-                                if (gate->target != nullptr) ++gate->target->dropped_messages;
+                                try {
+                                    queue->record_failure(receive_session, selected_group);
+                                } catch (...) {
+                                }
                             }
                         });
                 }
@@ -467,7 +410,6 @@ struct WmsTransport::Impl {
                 }
                 connections.push_back({endpoint_id, std::move(connection), receive_token});
             }
-            callback_gate->accepting.store(true, std::memory_order_release);
             return Result<void>::success();
         } catch (const winrt::hresult_error& error) {
             static_cast<void>(close_on_worker());
@@ -477,18 +419,11 @@ struct WmsTransport::Impl {
     }
 
     Result<void> close_on_worker() {
-        callback_gate->accepting.store(false, std::memory_order_release);
-        for (;;) {
-            std::optional<MidiStreamEvent> event;
-            {
-                std::scoped_lock lock(queue_mutex);
-                if (received_messages.empty()) break;
-                event = std::move(received_messages.front());
-                received_messages.pop_front();
-                record_dequeued_loss_marker(*event);
-            }
-            process_received(std::move(*event));
-        }
+        // After this no handler of this or an earlier session adds an event, and none is
+        // still adding one. What was accepted is delivered before close() returns, and
+        // nothing is carried into a later session.
+        receive_queue->close_session();
+        while (auto event = receive_queue->pop()) process_received(std::move(*event));
         try {
             if (session) {
                 for (auto& state : connections) {
@@ -589,10 +524,10 @@ MidiTransportCapabilities WmsTransport::capabilities() const noexcept {
 }
 
 MidiTransportDiagnostics WmsTransport::diagnostics() const noexcept {
-    return {impl_->callback_gate->native_callbacks.load(), impl_->delivered_messages.load(),
-            impl_->transmitted_messages.load(), impl_->dropped_messages.load(),
-            impl_->callback_gate->late_callbacks.load(),
-            impl_->queue_high_water_mark.load(),
+    return {impl_->receive_queue->native_callbacks(), impl_->delivered_messages.load(),
+            impl_->transmitted_messages.load(), impl_->receive_queue->dropped(),
+            impl_->receive_queue->late_callbacks(),
+            impl_->receive_queue->high_water_mark(),
             impl_->worker_mta_apartment_observed.load(std::memory_order_acquire)};
 }
 

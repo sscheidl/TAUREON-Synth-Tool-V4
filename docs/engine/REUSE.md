@@ -144,6 +144,15 @@ caller thread. Never call a control method, destroy the transport, throw, or wai
 for its worker from a handler. Replacement/clearing is not a callback join: an
 already-copied handler can still run.
 
+WMS gives the same guarantee for `close()`: it stops accepting from the
+`MessageReceived` handlers and waits for any that is still adding a message, delivers
+what was already received, and then returns; no application handler runs after that.
+Handlers are tied to the session they were opened for, so a late callback from a closed
+connection is never delivered into a later `open()`. Messages waiting for the transport
+worker are limited to 4 MiB of UMP words (a 1 MiB SysEx needs about 1.4 MB); beyond that
+they are dropped with one ordered `queue_overflow` marker per group and overflow run, and
+a message that cannot be read becomes an ordered `backend_reported_loss`.
+
 WinMM has the stronger reusable-backend contract documented in its public header:
 queued callbacks may be delivered while `close()` is running, but no application
 handler is called after `close()` returns, including on a close error. Successful
