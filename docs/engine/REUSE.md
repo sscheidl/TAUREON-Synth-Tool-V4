@@ -189,6 +189,9 @@ worker are limited to 4 MiB of UMP words (a 1 MiB SysEx needs about 1.4 MB); bey
 they are dropped with one ordered `queue_overflow` marker per group and overflow run, and
 a message that cannot be read becomes an ordered `backend_reported_loss`.
 
+WMS routes come from an endpoint's function blocks when it declares any, otherwise from
+its group terminal blocks; enumeration and the endpoint watcher use the same rule.
+
 WMS watches endpoints with `MidiEndpointDeviceWatcher` for the lifetime of the
 transport (`supports_endpoint_notifications` is true). Endpoints that exist when the
 watcher starts are not reported; after that the endpoint handler gets `appeared`,

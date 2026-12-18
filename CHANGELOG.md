@@ -42,6 +42,14 @@ All notable TAUREON V4 changes will be documented here.
   and with `chunk_bytes` a SysEx goes out as several long-message buffers in order,
   `chunk_delay` apart (every part, however short, through `midiOutLongMsg`). Pacing is
   off by default. Covered by fake-driver tests; not validated on MIDI hardware.
+- WMS routes come from an endpoint's declared function blocks when it has any, and from
+  its group terminal blocks otherwise, never from both (Microsoft's guidance). Inactive
+  function blocks offer no route, overlapping blocks give one route per group and
+  direction, and a function-block route carries the block's name. For MIDI 2.0 devices
+  whose function blocks cover fewer groups than their terminal blocks, routes saved for
+  the other groups are reported as missing instead of opening a group the device does
+  not use.
+
 - WMS: endpoint changes are reported through `MidiEndpointDeviceWatcher`
   (`supports_endpoint_notifications` is now true): `appeared`, `disappeared` and
   `metadata_changed` per route, and `selected_route_unavailable` once when the open
