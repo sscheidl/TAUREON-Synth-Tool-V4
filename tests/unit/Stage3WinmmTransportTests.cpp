@@ -1,6 +1,7 @@
 #include "TestSupport.hpp"
 
 #include <taureon/core/sysex/SysExCaptureSession.hpp>
+#include <taureon/core/transfer/TransferEngine.hpp>
 #include <taureon/core/sysex/SyxFile.hpp>
 #include <taureon/transports/winmm/WinmmTransport.hpp>
 #include "transports/winmm/WinmmTransportTestAccess.hpp"
@@ -20,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <variant>
@@ -1479,6 +1481,164 @@ void close_waits_for_a_header_returned_late_by_another_thread() {
     TAUREON_REQUIRE(transport->state() == TransportState::closed);
 }
 
+// Issue #33: stop, parts and progress inside one long message.
+struct ControlledSend {
+    std::stop_source source;
+    MidiSendControl control;
+    std::mutex mutex;
+    std::vector<std::uint64_t> progress;
+
+    ControlledSend(const std::size_t chunk_bytes = 0,
+                   const std::chrono::milliseconds chunk_delay = {}) {
+        control.stop = source.get_token();
+        control.chunk_bytes = chunk_bytes;
+        control.chunk_delay = chunk_delay;
+        control.on_progress = [this](const std::uint64_t sent) {
+            std::scoped_lock lock(mutex);
+            progress.push_back(sent);
+        };
+    }
+};
+
+std::unique_ptr<WinmmTransport> open_output(const std::shared_ptr<RealtimeApi>& api) {
+    auto transport = WinmmTransportTestAccess::create(api);
+    const auto endpoints = transport->enumerate();
+    TAUREON_REQUIRE(endpoints);
+    TAUREON_REQUIRE(transport->open({std::nullopt, endpoints.value()[1].identity}));
+    return transport;
+}
+
+void a_long_message_in_parts_arrives_in_order_with_progress() {
+    auto api = std::make_shared<RealtimeApi>();
+    auto transport = open_output(api);
+    TAUREON_REQUIRE(transport->capabilities().supports_send_control);
+    const auto sysex = patterned_sysex(10000);
+    ControlledSend send(4096);
+    TAUREON_REQUIRE(transport->send_controlled(
+        {MidiBackend::winmm, Midi1NativeMessage{sysex}, std::nullopt}, send.control));
+
+    TAUREON_REQUIRE(api->long_messages.size() == 3);
+    TAUREON_REQUIRE(api->long_messages[0].size() == 4096);
+    TAUREON_REQUIRE(api->long_messages[1].size() == 4096);
+    TAUREON_REQUIRE(api->long_messages[2].size() == 1808);
+    std::vector<std::uint8_t> joined;
+    for (const auto& part : api->long_messages) joined.insert(joined.end(), part.begin(), part.end());
+    TAUREON_REQUIRE(joined == sysex);
+    TAUREON_REQUIRE(send.progress == std::vector<std::uint64_t>({4096, 8192, 10000}));
+    TAUREON_REQUIRE(transport->diagnostics().transmitted_messages == 1);
+    TAUREON_REQUIRE(transport->close());
+}
+
+// A final part of three bytes or fewer still goes out as a long message: the short path
+// carries no SysEx state.
+void a_short_final_part_still_uses_the_long_message_path() {
+    auto api = std::make_shared<RealtimeApi>();
+    auto transport = open_output(api);
+    ControlledSend send(4096);
+    TAUREON_REQUIRE(transport->send_controlled(
+        {MidiBackend::winmm, Midi1NativeMessage{patterned_sysex(4099)}, std::nullopt},
+        send.control));
+    TAUREON_REQUIRE(api->long_messages.size() == 2);
+    TAUREON_REQUIRE(api->long_messages[1].size() == 3);
+    TAUREON_REQUIRE(api->short_messages.empty());
+    TAUREON_REQUIRE(transport->close());
+}
+
+// A stop while the driver still holds a buffer aborts it with midiOutReset.
+void a_stop_while_a_part_is_out_aborts_it() {
+    auto api = std::make_shared<RealtimeApi>();
+    auto transport = open_output(api);
+    ControlledSend send;
+    Result<void> result = Result<void>::success();
+    std::thread sender;
+    AtExit cleanup{[&] {
+        send.source.request_stop();
+        if (sender.joinable()) sender.join();
+        api->defer_long_completions(false);
+        static_cast<void>(transport->close());
+    }};
+
+    api->defer_long_completions(true);
+    sender = std::thread([&] {
+        result = transport->send_controlled(
+            {MidiBackend::winmm, Midi1NativeMessage{patterned_sysex(65536)}, std::nullopt},
+            send.control);
+    });
+    TAUREON_REQUIRE(api->wait_until_long_is_pending());
+    const auto requested = std::chrono::steady_clock::now();
+    send.source.request_stop();
+    sender.join();
+    TAUREON_REQUIRE(std::chrono::steady_clock::now() - requested < std::chrono::seconds(2));
+    TAUREON_REQUIRE(!result);
+    TAUREON_REQUIRE(result.error().code == MidiErrorCode::transfer_cancelled);
+    TAUREON_REQUIRE(std::count(api->events.begin(), api->events.end(), "reset-output") == 1);
+    TAUREON_REQUIRE(transport->diagnostics().transmitted_messages == 0);
+
+    // The aborted buffer was returned: the port stays usable.
+    api->defer_long_completions(false);
+    TAUREON_REQUIRE(transport->send(
+        {MidiBackend::winmm, Midi1NativeMessage{sysex_of(16)}, std::nullopt}));
+    TAUREON_REQUIRE(transport->close());
+}
+
+// A stop between parts ends the send without a reset; nothing more is handed over.
+// Here it comes from the progress callback, on the transport's own thread.
+void a_stop_between_parts_sends_nothing_more() {
+    auto api = std::make_shared<RealtimeApi>();
+    auto transport = open_output(api);
+    ControlledSend send(1000, std::chrono::seconds(10));
+    send.control.on_progress = [&](const std::uint64_t sent) {
+        if (sent == 1000) send.source.request_stop();
+    };
+    const auto started = std::chrono::steady_clock::now();
+    const auto result = transport->send_controlled(
+        {MidiBackend::winmm, Midi1NativeMessage{patterned_sysex(3000)}, std::nullopt},
+        send.control);
+    TAUREON_REQUIRE(std::chrono::steady_clock::now() - started < std::chrono::seconds(2));
+    TAUREON_REQUIRE(!result);
+    TAUREON_REQUIRE(result.error().code == MidiErrorCode::transfer_cancelled);
+    TAUREON_REQUIRE(api->long_messages.size() == 1);
+    TAUREON_REQUIRE(std::count(api->events.begin(), api->events.end(), "reset-output") == 0);
+    TAUREON_REQUIRE(transport->diagnostics().transmitted_messages == 0);
+    TAUREON_REQUIRE(transport->close());
+}
+
+void parts_are_paced_by_the_chunk_delay() {
+    auto api = std::make_shared<RealtimeApi>();
+    auto transport = open_output(api);
+    ControlledSend send(1000, std::chrono::milliseconds(60));
+    const auto started = std::chrono::steady_clock::now();
+    TAUREON_REQUIRE(transport->send_controlled(
+        {MidiBackend::winmm, Midi1NativeMessage{patterned_sysex(3000)}, std::nullopt},
+        send.control));
+    TAUREON_REQUIRE(std::chrono::steady_clock::now() - started >=
+                    std::chrono::milliseconds(120));
+    TAUREON_REQUIRE(api->long_messages.size() == 3);
+    TAUREON_REQUIRE(transport->close());
+}
+
+// The engine's timeout reaches a WinMM long message that the driver never finishes.
+void transfer_timeout_aborts_a_winmm_long_message() {
+    auto api = std::make_shared<RealtimeApi>();
+    auto transport = open_output(api);
+    api->defer_long_completions(true);
+    taureon::transfer::TransferEngine engine(*transport);
+    const auto started = std::chrono::steady_clock::now();
+    taureon::transfer::TransferOptions options;
+    options.timeout = std::chrono::milliseconds(200);
+    TAUREON_REQUIRE(engine.start(
+        {{MidiBackend::winmm, Midi1NativeMessage{patterned_sysex(65536)}, std::nullopt}},
+        options));
+    const auto result = engine.wait();
+    TAUREON_REQUIRE(std::chrono::steady_clock::now() - started < std::chrono::seconds(2));
+    TAUREON_REQUIRE(result.state == taureon::transfer::TransferState::failed);
+    TAUREON_REQUIRE(result.error && result.error->code == MidiErrorCode::timeout);
+    TAUREON_REQUIRE(result.progress.messages_accepted == 0);
+    TAUREON_REQUIRE(std::count(api->events.begin(), api->events.end(), "reset-output") == 1);
+    api->defer_long_completions(false);
+    TAUREON_REQUIRE(transport->close());
+}
+
 } // namespace
 
 int main() {
@@ -1505,5 +1665,11 @@ int main() {
         overlapping_callback_threads_keep_per_source_order();
         a_failed_copy_becomes_an_ordered_loss_and_the_header_is_requeued();
         close_waits_for_a_header_returned_late_by_another_thread();
+        a_long_message_in_parts_arrives_in_order_with_progress();
+        a_short_final_part_still_uses_the_long_message_path();
+        a_stop_while_a_part_is_out_aborts_it();
+        a_stop_between_parts_sends_nothing_more();
+        parts_are_paced_by_the_chunk_delay();
+        transfer_timeout_aborts_a_winmm_long_message();
     });
 }

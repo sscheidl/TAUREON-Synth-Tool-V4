@@ -18,7 +18,9 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <utility>
@@ -864,17 +866,27 @@ struct WinmmTransport::Impl {
         lock.lock();
     }
 
+    // Waits until the driver has returned every output header. A stop, when given, ends
+    // the wait early with transfer_cancelled; a send_controlled() registers a callback
+    // that wakes queue_changed when its stop is requested.
     Result<void> wait_for_output_buffers(const char* operation,
-                                         const std::chrono::milliseconds allowance) {
+                                         const std::chrono::milliseconds allowance,
+                                         const std::stop_token* stop = nullptr) {
         const auto deadline = std::chrono::steady_clock::now() + allowance;
+        const auto stop_requested = [&] { return stop != nullptr && stop->stop_requested(); };
         std::unique_lock lock(queue_mutex);
         while (!all_output_buffers_returned()) {
             if (!output_completions.empty()) {
                 drain_one_output_completion(lock);
                 continue;
             }
-            if (!queue_changed.wait_until(lock, deadline,
-                                          [&] { return !output_completions.empty(); })) {
+            if (stop_requested()) {
+                return Result<void>::failure({MidiErrorCode::transfer_cancelled,
+                                              "send cancelled", operation, std::nullopt});
+            }
+            if (!queue_changed.wait_until(lock, deadline, [&] {
+                    return !output_completions.empty() || stop_requested();
+                })) {
                 return Result<void>::failure(
                     {MidiErrorCode::timeout,
                      "timed out waiting for WinMM to return submitted output headers",
@@ -882,6 +894,15 @@ struct WinmmTransport::Impl {
             }
         }
         return Result<void>::success();
+    }
+
+    // Waits for `delay` unless the stop is requested first; returns false on a stop.
+    bool pause_between_parts(const std::chrono::milliseconds delay,
+                             const std::stop_token& stop) {
+        if (delay.count() <= 0) return !stop.stop_requested();
+        std::unique_lock lock(queue_mutex);
+        return !queue_changed.wait_until(lock, std::chrono::steady_clock::now() + delay,
+                                         [&] { return stop.stop_requested(); });
     }
 
     // A header left behind by an earlier failed long send is retried here. One the driver
@@ -905,7 +926,8 @@ struct WinmmTransport::Impl {
         return Result<void>::success();
     }
 
-    Result<void> send_on_worker(const NativeMidiMessage& message) {
+    Result<void> send_on_worker(const NativeMidiMessage& message,
+                                const MidiSendControl* control = nullptr) {
         if (!output_handle) {
             return Result<void>::failure(
                 {MidiErrorCode::invalid_state, "WinMM output is not open", {}, std::nullopt});
@@ -926,6 +948,11 @@ struct WinmmTransport::Impl {
                  std::nullopt});
         }
 
+        if (control != nullptr && control->stop.stop_requested()) {
+            return Result<void>::failure({MidiErrorCode::transfer_cancelled,
+                                          "send cancelled before it started", {},
+                                          std::nullopt});
+        }
         const auto expected_short_size = short_message_size(midi1->bytes.front());
         if (expected_short_size != 0 && midi1->bytes.size() == expected_short_size) {
             DWORD packed{};
@@ -956,10 +983,50 @@ struct WinmmTransport::Impl {
         }
         const auto reclaimed = reclaim_output_buffers();
         if (!reclaimed) return reclaimed;
+
+        // A SysEx may be handed over in several long-message buffers; WinMM sends them in
+        // order and the receiver sees one message. Every part goes through
+        // midiOutLongMsg, whatever its size: midiOutShortMsg carries no SysEx state.
+        const std::span<const std::uint8_t> bytes(midi1->bytes);
+        const std::size_t part_size =
+            control != nullptr && control->chunk_bytes != 0 ? control->chunk_bytes : bytes.size();
+        const std::stop_token* stop = control != nullptr ? &control->stop : nullptr;
+        std::size_t sent = 0;
+        while (sent < bytes.size()) {
+            if (sent != 0 && !pause_between_parts(control->chunk_delay, control->stop)) {
+                return cancelled_after(sent, bytes.size());
+            }
+            if (stop != nullptr && stop->stop_requested()) return cancelled_after(sent, bytes.size());
+            const auto part = bytes.subspan(sent, (std::min)(part_size, bytes.size() - sent));
+            const auto delivered = send_long_part(part, stop, sent, bytes.size());
+            if (!delivered) return delivered;
+            sent += part.size();
+            if (control != nullptr && control->on_progress) control->on_progress(sent);
+        }
+        ++transmitted_messages;
+        return Result<void>::success();
+    }
+
+    static Result<void> cancelled_after(const std::size_t sent, const std::size_t total) {
+        return Result<void>::failure(
+            {MidiErrorCode::transfer_cancelled,
+             "WinMM long message cancelled after " + std::to_string(sent) + " of " +
+                 std::to_string(total) +
+                 " bytes; the device may hold the message without its end",
+             "midiOutLongMsg", std::nullopt});
+    }
+
+    // Sends one long-message buffer and waits until the driver reports it done. A
+    // timeout or a stop requests an abort with midiOutReset; either is a failure, since
+    // the device may then have received only part of the buffer.
+    Result<void> send_long_part(const std::span<const std::uint8_t> part,
+                                const std::stop_token* stop, const std::size_t offset,
+                                const std::size_t total) {
         // Reserve the owner slot first: a failed allocation after a successful prepare
         // would otherwise leave the prepared header with a local owner only.
         output_buffers.reserve(output_buffers.size() + 1);
-        auto buffer = std::make_unique<WinmmOutputBuffer>(*native_api, output_handle, midi1->bytes);
+        auto buffer = std::make_unique<WinmmOutputBuffer>(
+            *native_api, output_handle, std::vector<std::uint8_t>(part.begin(), part.end()));
         const auto prepared = buffer->prepare();
         if (!prepared) return prepared;
         output_buffers.push_back(std::move(buffer));
@@ -975,34 +1042,41 @@ struct WinmmTransport::Impl {
         const auto allowance =
             timing.base +
             std::chrono::ceil<std::chrono::milliseconds>(
-                timing.per_byte *
-                static_cast<std::chrono::microseconds::rep>(midi1->bytes.size()));
-        if (!wait_for_output_buffers("midiOutLongMsg", allowance)) {
-            // The driver did not finish in time. midiOutReset is asked to abort the
-            // message, so the device may have received only part of it: this is never a
-            // successful send, whether or not the reset works or hands the header back.
+                timing.per_byte * static_cast<std::chrono::microseconds::rep>(part.size()));
+        const auto waited = wait_for_output_buffers("midiOutLongMsg", allowance, stop);
+        if (!waited) {
+            const bool cancelled = waited.error().code == MidiErrorCode::transfer_cancelled;
+            // The driver did not finish in time, or the caller stopped the send.
+            // midiOutReset is asked to abort the message, so the device may have received
+            // only part of it: this is never a successful send, whether or not the reset
+            // works or hands the header back.
             const auto reset = native_api->reset_output(output_handle);
+            const auto code = cancelled ? MidiErrorCode::transfer_cancelled : MidiErrorCode::timeout;
+            const std::string what =
+                cancelled ? "WinMM long message cancelled" :
+                            "WinMM did not finish the long message in time";
+            const std::string where = total == part.size() ? std::string{} :
+                " (part at byte " + std::to_string(offset) + " of " + std::to_string(total) + ")";
             if (reset != MMSYSERR_NOERROR) {
                 return Result<void>::failure(
-                    {MidiErrorCode::timeout,
-                     "WinMM did not finish the long message in time and midiOutReset could "
-                     "not abort it; the device may have received only part of it",
+                    {code,
+                     what + where + " and midiOutReset could not abort it; the device may "
+                                    "have received only part of it",
                      "midiOutLongMsg", static_cast<std::int64_t>(reset)});
             }
-            const Result<void> timed_out = Result<void>::failure(
-                {MidiErrorCode::timeout,
-                 "WinMM did not finish the long message in time; an abort was requested "
-                 "and the device may have received only part of it",
+            const Result<void> aborted = Result<void>::failure(
+                {code,
+                 what + where + "; an abort was requested and the device may have received "
+                                "only part of it",
                  "midiOutLongMsg", std::nullopt});
-            if (!wait_for_output_buffers("midiOutReset", timing.base)) return timed_out;
+            if (!wait_for_output_buffers("midiOutReset", timing.base)) return aborted;
             // A header that cannot be unprepared stays owned for a later retry.
             if (output_buffers.back()->unprepare()) output_buffers.pop_back();
-            return timed_out;
+            return aborted;
         }
         const auto unprepared = output_buffers.back()->unprepare();
         if (!unprepared) return unprepared;
         output_buffers.pop_back();
-        ++transmitted_messages;
         return Result<void>::success();
     }
 
@@ -1117,7 +1191,7 @@ WinmmTransport::~WinmmTransport() { static_cast<void>(close()); }
 MidiBackend WinmmTransport::backend() const noexcept { return MidiBackend::winmm; }
 
 MidiTransportCapabilities WinmmTransport::capabilities() const noexcept {
-    return {true, true, false, true, false};
+    return {true, true, false, true, false, true};
 }
 
 MidiTransportDiagnostics WinmmTransport::diagnostics() const noexcept {
@@ -1170,6 +1244,23 @@ Result<void> WinmmTransport::send(const NativeMidiMessage& message) {
             {MidiErrorCode::invalid_state, "WinMM transport is not open", {}, std::nullopt});
     }
     return impl_->invoke([this, message] { return impl_->send_on_worker(message); });
+}
+
+Result<void> WinmmTransport::send_controlled(const NativeMidiMessage& message,
+                                             const MidiSendControl& control) {
+    if (lifecycle_.state() != TransportState::open) {
+        return Result<void>::failure(
+            {MidiErrorCode::invalid_state, "WinMM transport is not open", {}, std::nullopt});
+    }
+    // The worker waits on queue_changed while a long message is out; a stop requested
+    // from any thread wakes it there. The callback takes queue_mutex only briefly and
+    // is never invoked while this thread holds it.
+    const std::stop_callback wake(control.stop, [this] {
+        { std::scoped_lock lock(impl_->queue_mutex); }
+        impl_->queue_changed.notify_all();
+    });
+    return impl_->invoke(
+        [this, &message, &control] { return impl_->send_on_worker(message, &control); });
 }
 
 void WinmmTransport::set_message_handler(MidiMessageHandler handler) {
