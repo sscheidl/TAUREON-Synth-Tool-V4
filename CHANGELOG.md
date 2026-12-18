@@ -6,6 +6,13 @@ All notable TAUREON V4 changes will be documented here.
 
 ### MIDI engine
 
+- WinMM: a route that goes away while open (MIM_CLOSE/MOM_CLOSE without `close()`, or
+  a send result naming a removed device) is reported once as `selected_route_unavailable`;
+  `state()` becomes `failed`, sends fail with `transport_disconnected` (a long message
+  that is out ends at once), and a running transfer stops. Nothing is reopened
+  automatically. Covered by fake-driver tests; whether real drivers send these messages
+  on unplug is not validated.
+
 - Package version 0.4.0: installed headers changed. `IMidiTransport` gains
   `send_controlled()` with `MidiSendControl` (stop token, optional parts and pause,
   progress callback) and `MidiTransportCapabilities::supports_send_control`;
