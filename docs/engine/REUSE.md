@@ -6,7 +6,7 @@ Qt, device profiles, or the product application. WinMM and WMS remain separate,
 optional Windows components so a consumer links only what it uses.
 
 This is a shared internal library for the owner's own TAUREON/Synth projects,
-not a public SDK or general-purpose MIDI framework. Version `0.3.0` identifies
+not a public SDK or general-purpose MIDI framework. Version `0.4.0` identifies
 the installed package; CMake requires an exact package version and consumers
 should also pin a source revision. No source or binary compatibility promise is
 made across revisions. The supported build and package route is Windows/MSVC;
@@ -40,18 +40,18 @@ foreach ($configuration in @('Debug', 'Release')) {
 In an independent CMake project:
 
 ```cmake
-find_package(TaureonMidiEngine 0.3.0 EXACT CONFIG REQUIRED COMPONENTS Core)
+find_package(TaureonMidiEngine 0.4.0 EXACT CONFIG REQUIRED COMPONENTS Core)
 target_link_libraries(my_app PRIVATE TaureonMidiEngine::MidiEngine)
 ```
 
 On Windows, request and link one native transport only when required:
 
 ```cmake
-find_package(TaureonMidiEngine 0.3.0 EXACT CONFIG REQUIRED COMPONENTS Core WinMM)
+find_package(TaureonMidiEngine 0.4.0 EXACT CONFIG REQUIRED COMPONENTS Core WinMM)
 target_link_libraries(my_app PRIVATE TaureonMidiEngine::WinmmTransport)
 
 # For a package built with TAUREON_ENABLE_WMS_TRANSPORT=ON:
-find_package(TaureonMidiEngine 0.3.0 EXACT CONFIG REQUIRED COMPONENTS Core WMS)
+find_package(TaureonMidiEngine 0.4.0 EXACT CONFIG REQUIRED COMPONENTS Core WMS)
 target_link_libraries(my_app PRIVATE TaureonMidiEngine::WmsTransport)
 ```
 
@@ -115,9 +115,34 @@ Its transport must remain alive until `wait()` and destruction complete. The
 owner serializes `start()`, `wait()`, and destruction; cancellation and progress
 queries may be made from other threads while the object is alive, and must finish
 before destruction. Progress handlers run on the worker
-thread and may request cancellation, but may not call `wait()`, destroy the engine,
-or throw. A transport `send()` that blocks can also block `wait()` beyond the
-configured timeout, which is checked between sends.
+thread, or for progress inside a message on the transport's thread, and may request
+cancellation, but may not call `wait()`, destroy the engine, or throw.
+
+The engine sends through `IMidiTransport::send_controlled()` (package 0.4.0). A
+transport that reports `supports_send_control` ends a message that is being sent when
+the transfer is cancelled or its timeout expires; the transfer then ends as
+`cancelled` or `failed(timeout)` and the device may hold part of that message. WinMM
+supports it: a stop aborts the long message with `midiOutReset`. With
+`TransferOptions::chunk_bytes` set, WinMM sends a SysEx as several long-message
+buffers in order, `chunk_delay` apart, and reports `current_message_bytes_sent` after
+each; a partly sent message never counts in `bytes_accepted`. WMS supports it too: a
+message goes to the service in transmissions, and a stop ends it between two of them;
+with `chunk_bytes` the parts are about that size (never splitting a packet),
+`chunk_delay` apart, with progress after each. A part the service has taken over is not
+recalled. An external transport inherits the interface default: there a stop is
+honoured only before a send starts, so a blocking `send()` can still extend `wait()`
+beyond the timeout.
+
+A WMS message may exceed the connection's word limit per transmission; the transport
+splits it between whole UMP packets and submits the parts in order. If Windows MIDI
+Services refuses a part, the rest is not sent and `send()` fails with the refusal and
+the number of words earlier parts had handed over; the device may then hold a partial
+message, and the transport never resends on its own. Parts are submitted without pacing,
+so a large transfer can be refused with `BufferFull` when the service's send buffer
+fills. A message that carries an explicit `wms-native-ticks` timestamp must fit one
+transmission; a larger one fails with `unsupported_capability` before anything is sent,
+because the service orders a scheduled message only within one call. UMP message type
+0xA is two words.
 
 ## Current capability boundary
 
@@ -126,7 +151,9 @@ configured timeout, which is checked between sends.
   authoritative.
 - UMP words can be carried without lossy flattening; generic MIDI 1.0 SysEx
   can be converted to/from UMP SysEx7 byte-exactly.
-- SysEx capture reports incomplete, malformed, and known-loss-affected frames;
+- SysEx capture reports incomplete, malformed, and known-loss-affected frames; a
+  frame is limited to 16 MiB by default; channel and system messages outside a MIDI 1.0
+  frame are not reported; a loss without a group taints every UMP group;
   transfer supports ordered submission, pacing, progress, and cancellation.
 - MIDI 2.0 Channel Voice semantics, SysEx8, MIDI-CI, and MPE zone/note-state
   interpretation are **not** implemented by this package.
@@ -143,6 +170,15 @@ configured timeout, which is checked between sends.
 caller thread. Never call a control method, destroy the transport, throw, or wait
 for its worker from a handler. Replacement/clearing is not a callback join: an
 already-copied handler can still run.
+
+A WinMM route that goes away while open, announced by `MIM_CLOSE`/`MOM_CLOSE` without a
+`close()` or by a send result that names a removed device (`MMSYSERR_NODRIVER`,
+`MIDIERR_NODEVICE`, `MMSYSERR_BADDEVICEID`), is reported once per route as
+`selected_route_unavailable` on the endpoint handler. From then on `state()` is `failed`
+and every send fails with `transport_disconnected`, including a long message that is out
+at that moment; `close()` still works, and a later `open()` starts afresh. The transport
+never reopens a route or chooses another one. WinMM reports no other endpoint changes
+(no polling), so `supports_endpoint_notifications` stays false.
 
 WMS gives the same guarantee for `close()`: it stops accepting from the
 `MessageReceived` handlers and waits for any that is still adding a message, delivers
