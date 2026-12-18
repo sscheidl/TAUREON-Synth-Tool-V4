@@ -9,7 +9,10 @@ This is a shared internal library for the owner's own TAUREON/Synth projects,
 not a public SDK or general-purpose MIDI framework. Version `0.3.0` identifies
 the installed package; CMake requires an exact package version and consumers
 should also pin a source revision. No source or binary compatibility promise is
-made across revisions. The supported build and package route is Windows/MSVC;
+made across revisions. Every change to an installed header under `include/taureon/`, a
+comment included, raises the package version; pull-request CI enforces this with
+`tools/CheckEngineHeaderVersion.cmake`, comparing against the default branch so that
+stacked pull requests meant to land together can share one new version. The supported build and package route is Windows/MSVC;
 other platforms have not been validated. A static-library consumer must use a
 compatible MSVC/STL toolchain, C++ runtime and configuration (Debug or Release).
 The current repository source is offered under the MIT license in `LICENSE`; historical

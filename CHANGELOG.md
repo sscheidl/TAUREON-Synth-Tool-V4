@@ -4,6 +4,12 @@ All notable TAUREON V4 changes will be documented here.
 
 ## [Unreleased]
 
+### Build and CI
+
+- Pull-request CI fails when installed engine headers under `include/taureon/` change
+  without a higher `TAUREON_MIDI_ENGINE_VERSION` than on the default branch
+  (`tools/CheckEngineHeaderVersion.cmake`, tested by `engine_header_version_check`).
+
 ### MIDI engine
 
 - WinMM: a long (SysEx) message that the driver does not report as finished in time
