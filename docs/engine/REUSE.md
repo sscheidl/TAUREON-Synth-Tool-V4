@@ -130,6 +130,17 @@ send control yet, and an external transport inherits the interface default: ther
 stop is honoured only before a send starts, so a blocking `send()` can still extend
 `wait()` beyond the timeout.
 
+A WMS message may exceed the connection's word limit per transmission; the transport
+splits it between whole UMP packets and submits the parts in order. If Windows MIDI
+Services refuses a part, the rest is not sent and `send()` fails with the refusal and
+the number of words earlier parts had handed over; the device may then hold a partial
+message, and the transport never resends on its own. Parts are submitted without pacing,
+so a large transfer can be refused with `BufferFull` when the service's send buffer
+fills. A message that carries an explicit `wms-native-ticks` timestamp must fit one
+transmission; a larger one fails with `unsupported_capability` before anything is sent,
+because the service orders a scheduled message only within one call. UMP message type
+0xA is two words.
+
 ## Current capability boundary
 
 - MIDI 1.0 parsing includes polyphonic key pressure (Poly AT), channel pressure,
