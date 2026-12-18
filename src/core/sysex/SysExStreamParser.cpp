@@ -1,5 +1,6 @@
 #include <taureon/core/sysex/SysExStreamParser.hpp>
 
+#include <string>
 #include <utility>
 
 namespace taureon::sysex {
@@ -22,6 +23,13 @@ SysExParseBatch SysExStreamParser::consume(const std::span<const std::uint8_t> b
             batch.realtime.push_back(byte);
             ++diagnostics_.realtime_bytes;
             continue;
+        }
+
+        if (!inside_ && discarding_) {
+            // The rest of a frame that went over the limit, which was reported already.
+            if (byte < 0x80) continue;
+            discarding_ = false;
+            if (byte == 0xf7) continue;
         }
 
         if (!inside_) {
@@ -48,6 +56,22 @@ SysExParseBatch SysExStreamParser::consume(const std::span<const std::uint8_t> b
             batch.frames.push_back(std::move(malformed));
             current_.assign(1, byte);
             current_data_loss_ = false;
+            continue;
+        }
+
+        if (byte < 0x80 && current_.size() + 2 > max_frame_bytes_) {
+            // No room for this byte and the closing F7.
+            SysExFrame oversized{SysExFrameStatus::malformed, std::move(current_),
+                                 "SysEx frame exceeds the limit of " +
+                                     std::to_string(max_frame_bytes_) +
+                                     " bytes (resource_limit_exceeded); the rest is skipped",
+                                 std::nullopt, current_data_loss_};
+            record(oversized);
+            batch.frames.push_back(std::move(oversized));
+            current_.clear();
+            inside_ = false;
+            current_data_loss_ = false;
+            discarding_ = true;
             continue;
         }
 
@@ -97,6 +121,7 @@ std::vector<SysExFrame> SysExStreamParser::finish() {
     }
     current_.clear();
     inside_ = false;
+    discarding_ = false;
     current_data_loss_ = false;
     pending_data_loss_ = false;
     return result;
@@ -105,6 +130,7 @@ std::vector<SysExFrame> SysExStreamParser::finish() {
 void SysExStreamParser::reset() noexcept {
     current_.clear();
     inside_ = false;
+    discarding_ = false;
     current_data_loss_ = false;
     pending_data_loss_ = false;
 }

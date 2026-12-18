@@ -29,6 +29,11 @@ public:
     // the driver may still reference, making later native callbacks safe no-ops.
     [[nodiscard]] Result<void> close() override;
     [[nodiscard]] Result<void> send(const NativeMidiMessage& message) override;
+    // Honours the stop while a long message is out (midiOutReset aborts it) and between
+    // parts. With chunk_bytes set, a SysEx goes out as several long-message buffers in
+    // order, chunk_delay apart, with progress after each.
+    [[nodiscard]] Result<void> send_controlled(const NativeMidiMessage& message,
+                                               const MidiSendControl& control) override;
     void set_message_handler(MidiMessageHandler handler) override;
     void set_stream_event_handler(MidiStreamEventHandler handler) override;
     void set_endpoint_change_handler(EndpointChangeHandler handler) override;
