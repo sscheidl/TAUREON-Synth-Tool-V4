@@ -189,6 +189,15 @@ worker are limited to 4 MiB of UMP words (a 1 MiB SysEx needs about 1.4 MB); bey
 they are dropped with one ordered `queue_overflow` marker per group and overflow run, and
 a message that cannot be read becomes an ordered `backend_reported_loss`.
 
+WMS watches endpoints with `MidiEndpointDeviceWatcher` for the lifetime of the
+transport (`supports_endpoint_notifications` is true). Endpoints that exist when the
+watcher starts are not reported; after that the endpoint handler gets `appeared`,
+`disappeared` and `metadata_changed` per route (endpoint id, group and direction), and
+`selected_route_unavailable` once for each route of an open connection whose endpoint or
+group goes away. From then on `state()` is `failed` and sends fail with
+`transport_disconnected`; `close()` succeeds even if disconnecting from the vanished
+endpoint fails. The transport never reopens a route, also not when its endpoint returns.
+
 WinMM has the stronger reusable-backend contract documented in its public header:
 queued callbacks may be delivered while `close()` is running, but no application
 handler is called after `close()` returns, including on a close error. Successful

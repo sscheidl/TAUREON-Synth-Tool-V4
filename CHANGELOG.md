@@ -42,6 +42,14 @@ All notable TAUREON V4 changes will be documented here.
   and with `chunk_bytes` a SysEx goes out as several long-message buffers in order,
   `chunk_delay` apart (every part, however short, through `midiOutLongMsg`). Pacing is
   off by default. Covered by fake-driver tests; not validated on MIDI hardware.
+- WMS: endpoint changes are reported through `MidiEndpointDeviceWatcher`
+  (`supports_endpoint_notifications` is now true): `appeared`, `disappeared` and
+  `metadata_changed` per route, and `selected_route_unavailable` once when the open
+  endpoint or its group goes away. `state()` then reports `failed`, sends fail with
+  `transport_disconnected`, and `close()` succeeds. Nothing is reopened automatically.
+  The rules are tested without WMS; the watcher itself is compiled in CI but not run
+  against Windows MIDI Services.
+
 - WMS receive: the backlog behind a busy worker is limited in bytes (4 MiB of UMP words)
   instead of 1024 messages, so a 1 MiB SysEx is no longer cut off at about 6 KB. An
   overflow is one ordered `queue_overflow` marker per group and overflow run; the run
