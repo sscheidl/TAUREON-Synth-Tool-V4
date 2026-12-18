@@ -2,6 +2,7 @@
 
 #include "WmsEndpointTracker.hpp"
 #include "WmsReceiveQueue.hpp"
+#include "WmsRoutes.hpp"
 #include <taureon/core/midi/RouteResolver.hpp>
 
 #include <windows.h>
@@ -400,39 +401,36 @@ struct WmsTransport::Impl {
         return Result<void>::success();
     }
 
-    static void append_route(std::vector<MidiEndpointDescriptor>& routes,
-                             const enumeration::MidiEndpointDeviceInformation& endpoint,
-                             const std::uint8_t group, const MidiDirection direction) {
-        const auto endpoint_id = winrt::to_string(endpoint.EndpointDeviceId());
-        const auto name = winrt::to_string(endpoint.Name());
-        routes.push_back({{MidiBackend::windows_midi_services, direction,
-                           WmsRouteIdentity{endpoint_id, group}},
-                          name, MidiProtocol::ump,
-                          {direction == MidiDirection::input, direction == MidiDirection::output,
-                           true, true},
-                          std::nullopt, std::nullopt});
+    template <typename Direction>
+    static BlockInfo::Direction block_direction(const Direction direction) noexcept {
+        // MidiFunctionBlockDirection and MidiGroupTerminalBlockDirection share the values.
+        switch (static_cast<int>(direction)) {
+        case 1: return BlockInfo::Direction::input;
+        case 2: return BlockInfo::Direction::output;
+        case 3: return BlockInfo::Direction::bidirectional;
+        default: return BlockInfo::Direction::undefined;
+        }
     }
 
+    // One helper for enumerate() and the endpoint watcher, so listing and opening never
+    // disagree about an endpoint's routes.
     static std::vector<MidiEndpointDescriptor> routes_of(
         const enumeration::MidiEndpointDeviceInformation& endpoint) {
-        std::vector<MidiEndpointDescriptor> routes;
-        for (const auto& block : endpoint.GetGroupTerminalBlocks()) {
-            const auto first_group = block.FirstGroup().Index();
-            for (std::uint8_t offset = 0; offset < block.GroupCount(); ++offset) {
-                const auto group = static_cast<std::uint8_t>(first_group + offset);
-                if (block.Direction() == enumeration::MidiGroupTerminalBlockDirection::BlockInput) {
-                    // Block directions are from the device's perspective: its input is our TX.
-                    append_route(routes, endpoint, group, MidiDirection::output);
-                } else if (block.Direction() ==
-                           enumeration::MidiGroupTerminalBlockDirection::BlockOutput) {
-                    append_route(routes, endpoint, group, MidiDirection::input);
-                } else {
-                    append_route(routes, endpoint, group, MidiDirection::input);
-                    append_route(routes, endpoint, group, MidiDirection::output);
-                }
-            }
+        std::vector<BlockInfo> function_blocks;
+        for (const auto& block : endpoint.GetDeclaredFunctionBlocks()) {
+            function_blocks.push_back({block.FirstGroup().Index(), block.GroupCount(),
+                                       block_direction(block.Direction()), block.IsActive(),
+                                       winrt::to_string(block.Name())});
         }
-        return routes;
+        std::vector<BlockInfo> terminal_blocks;
+        for (const auto& block : endpoint.GetGroupTerminalBlocks()) {
+            terminal_blocks.push_back({block.FirstGroup().Index(), block.GroupCount(),
+                                       block_direction(block.Direction()), true,
+                                       winrt::to_string(block.Name())});
+        }
+        return routes_from_blocks(winrt::to_string(endpoint.EndpointDeviceId()),
+                                  winrt::to_string(endpoint.Name()), function_blocks,
+                                  terminal_blocks);
     }
 
     Result<std::vector<MidiEndpointDescriptor>> enumerate_on_worker() const {
