@@ -6,6 +6,21 @@ All notable TAUREON V4 changes will be documented here.
 
 ### MIDI engine
 
+- Package version 0.4.0: installed headers changed. `IMidiTransport` gains
+  `send_controlled()` with `MidiSendControl` (stop token, optional parts and pause,
+  progress callback) and `MidiTransportCapabilities::supports_send_control`;
+  `TransferOptions` gains `chunk_bytes` and `chunk_delay`; `TransferProgress` gains
+  `current_message_bytes_sent`. Existing transports compile unchanged: the new method
+  has a default that honours a stop only before the send starts.
+- Transfer: cancellation and the timeout now also end a message that is being sent,
+  on transports that support it. The timeout is enforced by a watchdog, so a 100 KB
+  SysEx no longer runs to its end after the deadline. Progress inside a message is
+  reported in bytes; a partly sent message is never counted as accepted.
+- WinMM supports send control: a stop aborts the long message with `midiOutReset`,
+  and with `chunk_bytes` a SysEx goes out as several long-message buffers in order,
+  `chunk_delay` apart (every part, however short, through `midiOutLongMsg`). Pacing is
+  off by default. Covered by fake-driver tests; not validated on MIDI hardware.
+
 - WinMM: a long (SysEx) message that the driver does not report as finished in time
   is no longer counted as sent. The wait now grows with the message size (5 s plus
   640 µs per byte, twice MIDI DIN wire time) instead of a fixed 5 s, which had cut off

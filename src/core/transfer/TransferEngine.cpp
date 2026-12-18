@@ -25,6 +25,11 @@ midi::MidiError disconnected_error() {
             "transport is no longer open", {}, std::nullopt};
 }
 
+bool terminal(const TransferState state) noexcept {
+    return state == TransferState::completed || state == TransferState::cancelled ||
+           state == TransferState::failed;
+}
+
 } // namespace
 
 TransferEngine::TransferEngine(midi::IMidiTransport& transport) : transport_(transport) {}
@@ -32,6 +37,7 @@ TransferEngine::TransferEngine(midi::IMidiTransport& transport) : transport_(tra
 TransferEngine::~TransferEngine() {
     request_cancel();
     if (worker_.joinable()) worker_.join();
+    if (watchdog_.joinable()) watchdog_.join();
 }
 
 midi::Result<void> TransferEngine::start(std::vector<midi::NativeMidiMessage> messages,
@@ -48,6 +54,12 @@ midi::Result<void> TransferEngine::start(std::vector<midi::NativeMidiMessage> me
     for (const auto& message : messages) progress_.bytes_total += message_size(message);
     result_ = {TransferState::preparing, progress_, std::nullopt};
 
+    // The deadline also has to end a message that is being sent, while the worker waits
+    // inside the transport; the watchdog requests the transport stop at that moment.
+    if (options.timeout) {
+        const auto deadline = std::chrono::steady_clock::now() + *options.timeout;
+        watchdog_ = std::thread([this, deadline] { watchdog_main(deadline); });
+    }
     worker_ = std::thread([this, messages = std::move(messages), options,
                            handler = std::move(handler)]() mutable {
         worker_main(std::move(messages), options, std::move(handler));
@@ -57,6 +69,7 @@ midi::Result<void> TransferEngine::start(std::vector<midi::NativeMidiMessage> me
 
 void TransferEngine::request_cancel() noexcept {
     cancel_requested_.store(true, std::memory_order_release);
+    stop_source_.request_stop();
     {
         std::scoped_lock lock(mutex_);
         if (progress_.state == TransferState::running ||
@@ -72,6 +85,7 @@ void TransferEngine::request_cancel() noexcept {
 
 TransferResult TransferEngine::wait() {
     if (worker_.joinable()) worker_.join();
+    if (watchdog_.joinable()) watchdog_.join();
     std::scoped_lock lock(mutex_);
     return result_;
 }
@@ -84,6 +98,18 @@ TransferState TransferEngine::state() const noexcept {
 TransferProgress TransferEngine::progress() const noexcept {
     std::scoped_lock lock(mutex_);
     return progress_;
+}
+
+void TransferEngine::watchdog_main(const std::chrono::steady_clock::time_point deadline) {
+    {
+        std::unique_lock lock(mutex_);
+        if (changed_.wait_until(lock, deadline, [this] { return terminal(progress_.state); })) {
+            return;
+        }
+        timed_out_.store(true, std::memory_order_release);
+    }
+    stop_source_.request_stop();
+    changed_.notify_all();
 }
 
 void TransferEngine::publish(TransferProgressHandler& handler) {
@@ -112,34 +138,64 @@ void TransferEngine::worker_main(std::vector<midi::NativeMidiMessage> messages,
     const auto started = std::chrono::steady_clock::now();
     const auto deadline = options.timeout ?
         std::optional(started + *options.timeout) : std::nullopt;
+    const auto timed_out = [&] {
+        return timed_out_.load(std::memory_order_acquire) ||
+               (deadline && std::chrono::steady_clock::now() >= *deadline);
+    };
+    // A cancellation takes precedence over an expired deadline only if it came first;
+    // the watchdog never sets cancel_requested_.
+    const auto stopped = [&]() -> std::optional<std::pair<TransferState, midi::MidiError>> {
+        if (cancel_requested_.load(std::memory_order_acquire)) {
+            return std::pair{TransferState::cancelled, cancelled_error()};
+        }
+        if (timed_out()) return std::pair{TransferState::failed, timeout_error()};
+        return std::nullopt;
+    };
     {
         std::scoped_lock lock(mutex_);
         progress_.state = TransferState::running;
     }
     publish(handler);
 
-    for (std::size_t index = 0; index < messages.size(); ++index) {
-        if (cancel_requested_.load(std::memory_order_acquire)) {
-            finish(TransferState::cancelled, cancelled_error(), handler);
-            return;
+    midi::MidiSendControl control;
+    control.stop = stop_source_.get_token();
+    control.chunk_bytes = options.chunk_bytes;
+    control.chunk_delay = options.chunk_delay;
+    control.on_progress = [this, &handler](const std::uint64_t sent) {
+        {
+            std::scoped_lock lock(mutex_);
+            progress_.current_message_bytes_sent = sent;
         }
-        if (deadline && std::chrono::steady_clock::now() >= *deadline) {
-            finish(TransferState::failed, timeout_error(), handler);
+        publish(handler);
+    };
+
+    for (std::size_t index = 0; index < messages.size(); ++index) {
+        if (const auto stop = stopped()) {
+            finish(stop->first, stop->second, handler);
             return;
         }
         if (transport_.state() != midi::TransportState::open) {
             finish(TransferState::failed, disconnected_error(), handler);
             return;
         }
-        const auto sent = transport_.send(messages[index]);
+        const auto sent = transport_.send_controlled(messages[index], control);
         if (!sent) {
-            finish(TransferState::failed, sent.error(), handler);
+            // A send the engine stopped reports why the engine stopped it.
+            const auto stop = stopped();
+            if (stop && sent.error().code == midi::MidiErrorCode::transfer_cancelled) {
+                auto error = stop->second;
+                error.message += ": " + sent.error().message;
+                finish(stop->first, std::move(error), handler);
+            } else {
+                finish(TransferState::failed, sent.error(), handler);
+            }
             return;
         }
         {
             std::scoped_lock lock(mutex_);
             ++progress_.messages_accepted;
             progress_.bytes_accepted += message_size(messages[index]);
+            progress_.current_message_bytes_sent = 0;
         }
         publish(handler);
 
@@ -150,15 +206,12 @@ void TransferEngine::worker_main(std::vector<midi::NativeMidiMessage> messages,
                                      options.inter_message_delay;
         const auto wake = deadline ? (std::min)(pacing_deadline, *deadline) : pacing_deadline;
         changed_.wait_until(lock, wake, [this] {
-            return cancel_requested_.load(std::memory_order_acquire);
+            return cancel_requested_.load(std::memory_order_acquire) ||
+                   timed_out_.load(std::memory_order_acquire);
         });
         lock.unlock();
-        if (cancel_requested_.load(std::memory_order_acquire)) {
-            finish(TransferState::cancelled, cancelled_error(), handler);
-            return;
-        }
-        if (deadline && std::chrono::steady_clock::now() >= *deadline) {
-            finish(TransferState::failed, timeout_error(), handler);
+        if (const auto stop = stopped()) {
+            finish(stop->first, stop->second, handler);
             return;
         }
     }

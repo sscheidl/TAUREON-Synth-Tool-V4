@@ -6,7 +6,7 @@ Qt, device profiles, or the product application. WinMM and WMS remain separate,
 optional Windows components so a consumer links only what it uses.
 
 This is a shared internal library for the owner's own TAUREON/Synth projects,
-not a public SDK or general-purpose MIDI framework. Version `0.3.0` identifies
+not a public SDK or general-purpose MIDI framework. Version `0.4.0` identifies
 the installed package; CMake requires an exact package version and consumers
 should also pin a source revision. No source or binary compatibility promise is
 made across revisions. The supported build and package route is Windows/MSVC;
@@ -40,18 +40,18 @@ foreach ($configuration in @('Debug', 'Release')) {
 In an independent CMake project:
 
 ```cmake
-find_package(TaureonMidiEngine 0.3.0 EXACT CONFIG REQUIRED COMPONENTS Core)
+find_package(TaureonMidiEngine 0.4.0 EXACT CONFIG REQUIRED COMPONENTS Core)
 target_link_libraries(my_app PRIVATE TaureonMidiEngine::MidiEngine)
 ```
 
 On Windows, request and link one native transport only when required:
 
 ```cmake
-find_package(TaureonMidiEngine 0.3.0 EXACT CONFIG REQUIRED COMPONENTS Core WinMM)
+find_package(TaureonMidiEngine 0.4.0 EXACT CONFIG REQUIRED COMPONENTS Core WinMM)
 target_link_libraries(my_app PRIVATE TaureonMidiEngine::WinmmTransport)
 
 # For a package built with TAUREON_ENABLE_WMS_TRANSPORT=ON:
-find_package(TaureonMidiEngine 0.3.0 EXACT CONFIG REQUIRED COMPONENTS Core WMS)
+find_package(TaureonMidiEngine 0.4.0 EXACT CONFIG REQUIRED COMPONENTS Core WMS)
 target_link_libraries(my_app PRIVATE TaureonMidiEngine::WmsTransport)
 ```
 
@@ -115,9 +115,20 @@ Its transport must remain alive until `wait()` and destruction complete. The
 owner serializes `start()`, `wait()`, and destruction; cancellation and progress
 queries may be made from other threads while the object is alive, and must finish
 before destruction. Progress handlers run on the worker
-thread and may request cancellation, but may not call `wait()`, destroy the engine,
-or throw. A transport `send()` that blocks can also block `wait()` beyond the
-configured timeout, which is checked between sends.
+thread, or for progress inside a message on the transport's thread, and may request
+cancellation, but may not call `wait()`, destroy the engine, or throw.
+
+The engine sends through `IMidiTransport::send_controlled()` (package 0.4.0). A
+transport that reports `supports_send_control` ends a message that is being sent when
+the transfer is cancelled or its timeout expires; the transfer then ends as
+`cancelled` or `failed(timeout)` and the device may hold part of that message. WinMM
+supports it: a stop aborts the long message with `midiOutReset`. With
+`TransferOptions::chunk_bytes` set, WinMM sends a SysEx as several long-message
+buffers in order, `chunk_delay` apart, and reports `current_message_bytes_sent` after
+each; a partly sent message never counts in `bytes_accepted`. WMS does not support
+send control yet, and an external transport inherits the interface default: there a
+stop is honoured only before a send starts, so a blocking `send()` can still extend
+`wait()` beyond the timeout.
 
 ## Current capability boundary
 
