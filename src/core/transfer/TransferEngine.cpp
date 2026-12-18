@@ -1,5 +1,7 @@
 #include <taureon/core/transfer/TransferEngine.hpp>
 
+#include <string>
+#include <system_error>
 #include <variant>
 
 namespace taureon::transfer {
@@ -56,14 +58,29 @@ midi::Result<void> TransferEngine::start(std::vector<midi::NativeMidiMessage> me
 
     // The deadline also has to end a message that is being sent, while the worker waits
     // inside the transport; the watchdog requests the transport stop at that moment.
-    if (options.timeout) {
-        const auto deadline = std::chrono::steady_clock::now() + *options.timeout;
-        watchdog_ = std::thread([this, deadline] { watchdog_main(deadline); });
+    try {
+        if (options.timeout) {
+            const auto deadline = std::chrono::steady_clock::now() + *options.timeout;
+            watchdog_ = std::thread([this, deadline] { watchdog_main(deadline); });
+        }
+        worker_ = std::thread([this, messages = std::move(messages), options,
+                               handler = std::move(handler)]() mutable {
+            worker_main(std::move(messages), options, std::move(handler));
+        });
+    } catch (const std::system_error& error) {
+        // No worker: end the attempt here, so a watchdog that did start sees a terminal
+        // state and returns instead of waiting for the whole timeout.
+        const midi::MidiError failure{midi::MidiErrorCode::resource_limit_exceeded,
+                                      std::string("transfer thread could not be started: ") +
+                                          error.what(),
+                                      {}, std::nullopt};
+        progress_.state = TransferState::failed;
+        result_ = {TransferState::failed, progress_, failure};
+        lock.unlock();
+        changed_.notify_all();
+        if (watchdog_.joinable()) watchdog_.join();
+        return midi::Result<void>::failure(failure);
     }
-    worker_ = std::thread([this, messages = std::move(messages), options,
-                           handler = std::move(handler)]() mutable {
-        worker_main(std::move(messages), options, std::move(handler));
-    });
     return midi::Result<void>::success();
 }
 
@@ -103,7 +120,12 @@ TransferProgress TransferEngine::progress() const noexcept {
 void TransferEngine::watchdog_main(const std::chrono::steady_clock::time_point deadline) {
     {
         std::unique_lock lock(mutex_);
-        if (changed_.wait_until(lock, deadline, [this] { return terminal(progress_.state); })) {
+        // A cancellation ends the transfer without the watchdog; it also covers the
+        // destructor of an engine whose transfer never reached a terminal state.
+        if (changed_.wait_until(lock, deadline, [this] {
+                return terminal(progress_.state) ||
+                       cancel_requested_.load(std::memory_order_acquire);
+            })) {
             return;
         }
         timed_out_.store(true, std::memory_order_release);
