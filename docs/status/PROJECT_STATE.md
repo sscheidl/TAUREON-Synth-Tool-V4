@@ -260,7 +260,12 @@ No open review blocker remains. The three PR-#12 P1 threads (measurable receive-
 shutdown, successful close/final `closed`, GUI/WMS apartment observation) were resolved
 on 2026-09-28 after immutable-SHA CI, the retained 100-cycle soak on
 `7af5dcc0df6878b9bf9cb7263770126a7f5ecc8f`, and the main-sync re-verification; PR #12
-is merged. There is no currently reproduced runtime failure.
+is merged. That statement dates from 2026-10. **On 2026-12-19 a local 100-cycle run of
+`stage5_product_host_local --exercise-wms` on `bb0d05c` (the PR #43–#52 chain, now on `main`)
+crashed after about 1:46 min with `0xc0000005` in `Windows.Devices.Midi2.dll` 1.0.16.0
+(offset `0x1a3b0`); no handle trend was written. No 100-cycle pass is claimed for the
+current `main`. Cause open, tracked in
+[issue #54](https://github.com/sscheidl/TAUREON-Synth-Tool-V4/issues/54).**
 
 The Stage-5 gate still requires Product-Owner acceptance that automated or hosted
 runs cannot supply: a formal B-4 disposition and product-path physical MIDI/SysEx
