@@ -93,7 +93,7 @@ Target: Generic profile plus exactly one Novation Summit data profile
 
 Stage 5 – Qt 6 Product GUI
 Status: HOLD/ACTIVE — Block A merged; B-3 closed (PR #12 threads resolved and merged 2026-09-28); B-5 closed
-Gate: HOLD — native 150%/200% visual inspection (B-4) and product-path hardware evidence remain
+Gate: HOLD — formal B-4 disposition and product-path hardware evidence remain
 Implementation lead: Codex
 ```
 
@@ -146,7 +146,11 @@ Block-B disposition on the Product Owner's Windows machine:
   zero late callbacks. Both Windows-CI runs on the same SHA are green.
 - B-4 **PARTIAL:** all seven 1920x1080 workspaces pass native Windows 125% inspection.
   Effective 150% and 200% Qt simulations also fit and remain usable, but native Windows
-  150% and 200% inspection is still required.
+  inspection must be distinguished from those simulations. The later
+  [alpha feedback](ALPHA_FEEDBACK_20261006.md#display-scaling-disposition) records
+  the Product Owner's completed native 150% impression test and deferral of native
+  200% for the alpha. This is not a recorded full Stage-5 B-4 closure; no native
+  200% pass or Stage-5 gate is claimed.
 - B-5 **CLOSED:** the measured minimum changed from 1170x903 to 758x419 logical pixels;
   captures at DPR 1.25, 1.5, and 2.0 are now exactly 1920x1080.
 
@@ -258,9 +262,10 @@ on 2026-09-28 after immutable-SHA CI, the retained 100-cycle soak on
 `7af5dcc0df6878b9bf9cb7263770126a7f5ecc8f`, and the main-sync re-verification; PR #12
 is merged. There is no currently reproduced runtime failure.
 
-The Stage-5 gate is held only by Product-Owner evidence that automated or hosted runs
-cannot supply: native Windows 150%/200% visual inspection and product-path physical
-MIDI/SysEx evidence.
+The Stage-5 gate still requires Product-Owner acceptance that automated or hosted
+runs cannot supply: a formal B-4 disposition and product-path physical MIDI/SysEx
+evidence. Native 150% impression testing is recorded; native 200% was deferred
+for the alpha, not passed. The alpha disposition does not close Stage 5.
 
 No known Stage-4 implementation P0/P1 exists. Stage 4 is PASS/CLOSED at revision `986115d` after the mandatory
 Claude Code architecture review, with FU-3 carried forward as a non-blocking Stage-5 GUI/evidence refinement.
@@ -273,9 +278,11 @@ Stage-2 partial-open P1 remains closed by its transport-level regression. Stage-
 ordered-loss, exact conversion, grouped decode-failure, `.syx` I/O-diagnostic, large-data, clean-CI, and local
 WMS/WinMM evidence are recorded in [`STAGE_3_REPORT.md`](../stages/STAGE_3_REPORT.md).
 
-Pinned RC4 limitations remain visible but are not transport assumptions: the newer API-mode query is absent
-from the pinned metadata, and the isolated WinMM/WMS correlation helpers fail-fast and are not used for
-identity. Details are in [`STAGE_1_REPORT.md`](../stages/STAGE_1_REPORT.md).
+Historical RC4 limitations remain in [`STAGE_1_REPORT.md`](../stages/STAGE_1_REPORT.md).
+The current client uses Preview 10 as specified in
+[`WMS_DEPENDENCIES.md`](../reference/WMS_DEPENDENCIES.md); historical SDK observations
+must not be presented as its current runtime status. Route identity remains
+backend-specific, without WinMM/WMS correlation.
 
 ## Mandatory later-stage inputs
 
@@ -295,8 +302,9 @@ identity. Details are in [`STAGE_1_REPORT.md`](../stages/STAGE_1_REPORT.md).
   promotion; the matching order itself remains unchanged.
 - **Stage 5:** B-3 is closed: targeted review accepted the code remediation for all three
   PR-#12 P1 findings, its immutable-SHA CI and retained 100-cycle-soak conditions pass,
-  and the threads were formally resolved on 2026-09-28. Native 150%/200% visual
-  inspection and product-path physical-device evidence remain.
+  and the threads were formally resolved on 2026-09-28. Formal B-4 disposition
+  and product-path physical-device evidence remain; the alpha's native 150%
+  impression and deferred 200% scope are recorded separately.
 
 ## Stage 0 evidence correction (2026-08-24)
 
@@ -308,13 +316,13 @@ evidence and the review record changed. Details in [`STAGE_0_REPORT.md`](../stag
 
 ## Exact next action
 
-Keep Stage 5 at **HOLD/ACTIVE**. The Product Owner performs native Windows 1920x1080
-visual inspection of all seven workspaces at 150% and 200% display scaling (B-4). Any
-later product-path physical MIDI/SysEx work still requires its own safe, explicit scope.
-Feedback on alpha `v0.1.0-alpha.1` is handled through issues and focused pull requests
-and does not by itself change the Stage-5 gate. Merge the stacked PRs #18 → #19 → #20,
-then re-pin WMS to In-box Preview 10 and repeat read-only enumeration before any WMS
-product-path evidence. Do not begin Stage 6.
+Keep Stage 5 at **HOLD/ACTIVE**. Reconcile formal B-4 acceptance with the Product
+Owner's recorded native 150% impression and alpha-only 200% deferral; do not
+represent the deferral as a pass. Handle alpha.2 feedback through issues and
+focused pull requests. Preview-10 support and PRs #18–#25 are already merged;
+there is no remaining stacked-PR merge or SDK re-pin task. Any product-path
+physical MIDI/SysEx work still requires its own safe, explicit scope. A later
+release is needed to distribute PRs #23–#25. Do not begin Stage 6.
 
 ## Hardware validation
 
