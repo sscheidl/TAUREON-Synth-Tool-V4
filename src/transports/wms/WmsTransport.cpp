@@ -12,11 +12,13 @@
 
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Devices.Enumeration.h>
 #include <winrt/Windows.Devices.Midi2.h>
 #include <winrt/Windows.Devices.Midi2.Enumeration.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -100,6 +102,13 @@ struct WmsTransport::Impl {
         Impl* target{};
     };
     std::shared_ptr<WatchGate> watch_gate;
+    // Holds a watcher that has been told to stop until it reports Stopped.
+    struct WatcherStop {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool stopped{};
+        enumeration::MidiEndpointDeviceWatcher keep_alive{nullptr};
+    };
     enumeration::MidiEndpointDeviceWatcher watcher{nullptr};       // worker
     winrt::event_token watcher_added{};                           // worker
     winrt::event_token watcher_removed{};                         // worker
@@ -178,8 +187,20 @@ struct WmsTransport::Impl {
         return future.get();
     }
 
+    // The worker of the last transport would otherwise take the process's MTA down with it.
+    // That runs while Windows may still be calling back, and a transport created meanwhile
+    // cannot activate the API. The MTA is kept until the process ends, once per process.
+    static void keep_process_mta() {
+        static const HRESULT kept = [] {
+            CO_MTA_USAGE_COOKIE cookie{};
+            return CoIncrementMTAUsage(&cookie);
+        }();
+        winrt::check_hresult(kept);
+    }
+
     void initialize_runtime() {
         try {
+            keep_process_mta();
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
             apartment_initialized = true;
             APTTYPE apartment_type{};
@@ -315,22 +336,51 @@ struct WmsTransport::Impl {
         }
     }
 
+    // Worker. Stop() only asks the watcher to stop: Windows goes on delivering events until
+    // Stopped, and the Preview 11 watcher receives them through a plain pointer to itself.
+    // Releasing it earlier lets such an event use a destroyed object and crashes the
+    // process, so it is kept until Stopped. No lock is held while waiting.
     void stop_watcher() noexcept {
-        try {
-            if (watcher) {
-                watcher.Stop();
+        if (watcher) {
+            try {
                 if (watcher_added) watcher.Added(watcher_added);
                 if (watcher_updated) watcher.Updated(watcher_updated);
                 if (watcher_removed) watcher.Removed(watcher_removed);
                 if (watcher_completed) watcher.EnumerationCompleted(watcher_completed);
+                using Status = winrt::Windows::Devices::Enumeration::DeviceWatcherStatus;
+                const auto status = watcher.Status();
+                if (status == Status::Started || status == Status::EnumerationCompleted) {
+                    stop_and_wait(watcher);
+                }
+            } catch (...) {
             }
-        } catch (...) {
         }
         watcher_added = {};
         watcher_updated = {};
         watcher_removed = {};
         watcher_completed = {};
         watcher = nullptr;
+    }
+
+    static void stop_and_wait(const enumeration::MidiEndpointDeviceWatcher& running) {
+        const auto stop = std::make_shared<WatcherStop>();
+        stop->keep_alive = running;
+        running.Stopped([stop](enumeration::MidiEndpointDeviceWatcher const&,
+                               winrt::Windows::Foundation::IInspectable const&) {
+            enumeration::MidiEndpointDeviceWatcher release{nullptr};
+            {
+                std::scoped_lock lock(stop->mutex);
+                stop->stopped = true;
+                std::swap(release, stop->keep_alive);
+            }
+            stop->changed.notify_all();
+        });
+        // If this throws or the wait runs out, keep_alive still holds the watcher: a late
+        // event then finds a live object, at the cost of leaking it if Stopped never comes.
+        running.Stop();
+        std::unique_lock lock(stop->mutex);
+        static_cast<void>(stop->changed.wait_for(lock, std::chrono::seconds(5),
+                                                 [&] { return stop->stopped; }));
     }
 
     // Worker. A lost selected route fails the transport; every change goes to the

@@ -4,9 +4,11 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -30,6 +32,49 @@ std::vector<MidiEndpointDescriptor> find_named(
 
 bool safe_name(const std::string& name) { return name.starts_with("TAUREON S2 WMS "); }
 
+// Replaces one transport after the other while its endpoint watcher may still be listing
+// devices. Opens no endpoint and sends nothing. One thread on purpose: each transport is
+// then the last user of the process's MTA, as in the application, and the next one fails
+// if the MTA goes down with it. A watcher released too early can crash the process.
+int churn(const unsigned cycles) {
+    using Clock = std::chrono::steady_clock;
+    const auto since = [](const Clock::time_point start) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+    };
+    long long listing_ms{};
+    {
+        WmsTransport transport;
+        const auto started = Clock::now();
+        const auto endpoints = transport.enumerate();
+        if (!endpoints) {
+            std::cout << "SKIP: " << endpoints.error().message << std::endl;
+            return 77;
+        }
+        if (endpoints.value().empty()) {
+            std::cout << "SKIP: no WMS endpoint for the watcher to report" << std::endl;
+            return 77;
+        }
+        listing_ms = since(started);
+    }
+    long long longest_close_ms{};
+    for (unsigned cycle = 0; cycle < cycles; ++cycle) {
+        auto transport = std::make_unique<WmsTransport>();
+        // The application replaces a transport right after enumerate(), when the watcher
+        // reports its last devices. The small delay moves the end through that window.
+        if (const auto endpoints = transport->enumerate(); !endpoints) {
+            std::cerr << endpoints.error().message << std::endl;
+            return EXIT_FAILURE;
+        }
+        Sleep((cycle % 10) * 5);
+        const auto started = Clock::now();
+        transport.reset();
+        longest_close_ms = (std::max)(longest_close_ms, static_cast<long long>(since(started)));
+    }
+    std::cout << "{\"event\":\"stage2_wms_transport_churn\",\"cycles\":" << cycles
+              << ",\"listing_ms\":" << listing_ms
+              << ",\"longest_close_ms\":" << longest_close_ms << ",\"pass\":true}" << std::endl;
+    return EXIT_SUCCESS;
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -47,8 +92,14 @@ int main(int argc, char** argv) {
         return present ? EXIT_FAILURE : EXIT_SUCCESS;
     }
 
+    if (argc == 3 && std::string(argv[1]) == "--churn") {
+        const auto cycles = static_cast<unsigned>(std::stoul(argv[2]));
+        return cycles == 0 ? EXIT_FAILURE : churn(cycles);
+    }
+
     if (argc != 5 || std::string(argv[1]) != "--lifecycle") {
-        std::cerr << "usage: stage2_wms_local --lifecycle <input-name> <output-name> <cycles>"
+        std::cerr << "usage: stage2_wms_local --lifecycle <input-name> <output-name> <cycles>\n"
+                     "       stage2_wms_local --churn <cycles>"
                   << std::endl;
         return EXIT_FAILURE;
     }

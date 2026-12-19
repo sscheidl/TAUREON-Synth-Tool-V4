@@ -205,6 +205,9 @@ watcher starts are not reported; after that the endpoint handler gets `appeared`
 group goes away. From then on `state()` is `failed` and sends fail with
 `transport_disconnected`; `close()` succeeds even if disconnecting from the vanished
 endpoint fails. The transport never reopens a route, also not when its endpoint returns.
+Destroying the transport waits until the watcher has stopped (at most five seconds), because
+Windows can deliver device events until then. The first WMS transport keeps the process's
+multithreaded apartment (MTA) alive until the process ends.
 
 WinMM has the stronger reusable-backend contract documented in its public header:
 queued callbacks may be delivered while `close()` is running, but no application
