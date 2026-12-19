@@ -4,6 +4,122 @@ All notable TAUREON V4 changes will be documented here.
 
 ## [Unreleased]
 
+### Build and CI
+
+- Pull-request CI fails when installed engine headers under `include/taureon/` change
+  without a higher `TAUREON_MIDI_ENGINE_VERSION` than on the default branch
+  (`tools/CheckEngineHeaderVersion.cmake`, tested by `engine_header_version_check`).
+
+### SysEx files
+
+- Outside Windows, saving a `.syx` file with replacement no longer deletes the existing
+  file before moving the new one into place; `rename` replaces it in one step, and the
+  temporary file is synced first. Without replacement, a hard link claims the name only
+  if it is still free. Windows behaviour is unchanged.
+
+### MIDI engine
+
+- WinMM: a route that goes away while open (MIM_CLOSE/MOM_CLOSE without `close()`, or
+  a send result naming a removed device) is reported once as `selected_route_unavailable`;
+  `state()` becomes `failed`, sends fail with `transport_disconnected` (a long message
+  that is out ends at once), and a running transfer stops. Nothing is reopened
+  automatically. Covered by fake-driver tests; whether real drivers send these messages
+  on unplug is not validated.
+- Core (package 0.4.0, new header `taureon/core/midi/Ump.hpp`): one UMP packet-size
+  table for the capture session and the WMS transport; message type 0xA is two words, as
+  the specification says (it was three, so a SysEx7 packet after it was lost).
+- `SysExCaptureSession`: a WMS or external loss without a group taints every group (it
+  was ignored); complete channel and system messages that arrive outside a MIDI 1.0
+  SysEx frame are left out instead of being reported byte by byte as malformed frames,
+  while a status byte that breaks a frame is still reported; `open_frames()` and
+  `inside_frame()` show the frames still open.
+- `SysExStreamParser` and `SysEx7Assembler` limit one frame to 16 MiB by default (a
+  constructor argument changes it). A longer frame is reported once as malformed with
+  `resource_limit_exceeded` in its issue text, and its rest is skipped.
+- WMS supports send control (`supports_send_control`): a stop or the transfer timeout
+  ends a message between two transmissions to the service, and `chunk_bytes` /
+  `chunk_delay` pace a large message in smaller parts with progress after each. A
+  scheduled message stays in one transmission and is not paced.
+
+- Package version 0.4.0: installed headers changed. `IMidiTransport` gains
+  `send_controlled()` with `MidiSendControl` (stop token, optional parts and pause,
+  progress callback) and `MidiTransportCapabilities::supports_send_control`;
+  `TransferOptions` gains `chunk_bytes` and `chunk_delay`; `TransferProgress` gains
+  `current_message_bytes_sent`. Existing transports compile unchanged: the new method
+  has a default that honours a stop only before the send starts.
+- Transfer: cancellation and the timeout now also end a message that is being sent,
+  on transports that support it. The timeout is enforced by a watchdog, so a 100 KB
+  SysEx no longer runs to its end after the deadline. Progress inside a message is
+  reported in bytes; a partly sent message is never counted as accepted.
+- WinMM supports send control: a stop aborts the long message with `midiOutReset`,
+  and with `chunk_bytes` a SysEx goes out as several long-message buffers in order,
+  `chunk_delay` apart (every part, however short, through `midiOutLongMsg`). Pacing is
+  off by default. Covered by fake-driver tests; not validated on MIDI hardware.
+- WMS routes come from an endpoint's declared function blocks when it has any, and from
+  its group terminal blocks otherwise, never from both (Microsoft's guidance). Inactive
+  function blocks offer no route, overlapping blocks give one route per group and
+  direction, and a function-block route carries the block's name. For MIDI 2.0 devices
+  whose function blocks cover fewer groups than their terminal blocks, routes saved for
+  the other groups are reported as missing instead of opening a group the device does
+  not use.
+
+- WMS: endpoint changes are reported through `MidiEndpointDeviceWatcher`
+  (`supports_endpoint_notifications` is now true): `appeared`, `disappeared` and
+  `metadata_changed` per route, and `selected_route_unavailable` once when the open
+  endpoint or its group goes away. `state()` then reports `failed`, sends fail with
+  `transport_disconnected`, and `close()` succeeds. Nothing is reopened automatically.
+  The rules are tested without WMS; the watcher itself is compiled in CI but not run
+  against Windows MIDI Services.
+
+- WMS receive: the backlog behind a busy worker is limited in bytes (4 MiB of UMP words)
+  instead of 1024 messages, so a 1 MiB SysEx is no longer cut off at about 6 KB. An
+  overflow is one ordered `queue_overflow` marker per group and overflow run; the run
+  ends with the next message of that group that is kept. A message the handler cannot
+  read becomes an ordered loss instead of only a counter.
+- WMS close: no application handler runs after `close()` returns, and a late callback
+  from a closed session is never delivered into a later one. Before, a message accepted
+  while `close()` ran could reach the handlers afterwards.
+- WMS: the worker thread is now started after all other transport members exist; before,
+  it could run while some of them were still being initialised.
+- The queue is WinRT-free and tested on every platform; the transport itself is
+  compiled with WMS enabled in CI but not run against Windows MIDI Services there.
+
+- WinMM: a long (SysEx) message that the driver does not report as finished in time
+  is no longer counted as sent. The wait now grows with the message size (5 s plus
+  640 µs per byte, twice MIDI DIN wire time) instead of a fixed 5 s, which had cut off
+  messages above about 15 KB on a driver that completes at wire speed. The margin is a
+  technical reserve without hardware measurement and does not promise a complete
+  transfer. When the wait expires an abort is requested and `send()` fails with
+  `timeout`, because the device may have received only part of the message. While the
+  driver still holds that message's header, later long sends fail at once; they work
+  again after a late completion or after the port is reopened. Covered by fake-driver
+  tests; not validated on MIDI hardware.
+- WinMM: incoming SysEx no longer depends on the transport worker being free. A
+  separate receiver thread copies each input buffer and hands it back to the driver,
+  and the pool grew from 2 x 4096 bytes to 16 x 16 KiB, so a blocking long send or a
+  slow handler no longer leaves the driver without a buffer (WinMM discards SysEx
+  silently in that case). The native callback itself still calls no WinMM function.
+  Events keep their arrival order and are delivered once the worker is free. Received
+  long data waiting for the worker is limited to 16 MiB; beyond that, and when a buffer
+  cannot be copied, the stream carries an ordered loss marker. Covered by fake-driver
+  tests; not validated on MIDI hardware.
+- WMS: a message larger than the connection's limit per transmission (684 words in
+  Preview 11, about 2 KB of SysEx) is now handed to Windows MIDI Services in several
+  calls, split between whole UMP packets, instead of being rejected whole. The limit is
+  read from the connection. The first refused call stops the transfer and `send()`
+  fails, naming the refusal (for example `BufferFull`) and how many words earlier calls
+  had accepted; accepted is not the same as delivered. The parts are sent without
+  pacing, so a large transfer can fail at the service's send buffer. A message with an
+  explicit WMS timestamp must fit one transmission and is otherwise rejected before
+  anything is sent, because the service keeps packet order only within one call.
+- WMS: UMP message type 0xA is validated as the two-word packet the specification
+  defines (it was treated as three words), so a packet that follows it is now checked
+  at its real boundary, including the route-group check.
+- An opt-in local loopback check (`stage3_local_wms_large_sysex`) sends a 64 KiB SysEx
+  between two transports. The WMS transport compiles in CI with WMS enabled; it has not
+  been run against Windows MIDI Services there, the loopback check has not been run,
+  and hardware is not validated.
+
 ### Diagnostics
 
 - Exported engine-check results retain structured availability, route counts and
@@ -19,9 +135,13 @@ All notable TAUREON V4 changes will be documented here.
 
 ### Windows MIDI Services
 
-- The WMS backend now builds against the In-box Preview 10 API
-  (`Windows.Devices.Midi2` `0.99.88-preview.10`); the API surface it uses is
-  unchanged from Preview 9.
+- The WMS dependency now targets In-box Preview 11 (`0.99.92-preview.11`),
+  whose API interfaces are locked. The package and WINMD SHA-256 pins and default
+  dependency directory are updated; installed-Tools/app-local fallback remains
+  in use and public artifacts continue to exclude the API DLL/PRI.
+- Existing CMake caches migrate the former Preview-10 default to Preview 11.
+  WMS-enabled configuration rejects stale or modified WINMD metadata in any
+  selected dependency root, including explicit custom paths.
 - When no API sits beside the executable, WMS uses the API installed with the
   Windows MIDI Services Tools, so release ZIPs work without redistributing
   Microsoft's preview files. The activation error now names both options.

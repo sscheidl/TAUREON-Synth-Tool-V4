@@ -46,6 +46,7 @@ public:
     [[nodiscard]] Result<void> unprepare();
     [[nodiscard]] bool submitted() const noexcept;
     [[nodiscard]] MIDIHDR* native_header() noexcept;
+    [[nodiscard]] std::size_t recorded_size() const noexcept;
     [[nodiscard]] std::vector<std::uint8_t> recorded_bytes() const;
 
 private:

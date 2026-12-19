@@ -3,6 +3,16 @@
 **Last updated:** 2026-10-12 (status reconciliation by Codex at Product Owner request)
 **Maintained by:** ChatGPT Classic / Project Manager
 
+**Dependency update (2026-10-12):** this branch replaces the earlier Preview-10
+pin with In-box Preview 11 (`0.99.92-preview.11`). Local WMS-enabled build,
+25/25 software tests after cache-pin remediation, installed consumer linkage and read-only app-local/Tools
+API fallback checks passed. See [Preview-11 verification](WMS_PREVIEW11_20261012.md)
+for exact hashes, commands and the pre-reboot limitations. Stage 5 remains
+HOLD/ACTIVE; no physical MIDI/SysEx or native visual gate is closed. The older
+repository/PR inventory below is superseded by the separate status reconciliation
+in [PR #26](https://github.com/sscheidl/TAUREON-Synth-Tool-V4/pull/26); it is not
+the current list of open PRs or SDK work to perform.
+
 **Verified `main` baseline (2026-10-12, before this documentation update):**
 `69a8a6ce1a9684514818d3066a1b86f282285fb9`, the 2026-10-11 merge of
 [PR #25](https://github.com/sscheidl/TAUREON-Synth-Tool-V4/pull/25). Its exact PR
@@ -41,7 +51,7 @@ an experimental preview: product-path MIDI/SysEx transfer and device restore are
 validated, and it is **not** a Stage-5 gate (D-026).
 
 **Engine package:** PR #14 (merged 2026-09-27) and PR #15 (merged 2026-09-28) separate the generic
-MIDI/SysEx engine into an internal CMake package, currently version 0.3.0, with
+MIDI/SysEx engine into an internal CMake package, currently version 0.4.0, with
 `include/taureon` public headers, separately reusable Core/WinMM/WMS targets, and a
 WinMM callback context that remains safe when native close fails. It is for the
 owner's own TAUREON projects, not a public SDK. The repository is public since

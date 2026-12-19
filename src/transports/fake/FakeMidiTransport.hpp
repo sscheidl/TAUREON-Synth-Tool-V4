@@ -20,6 +20,10 @@ public:
     [[nodiscard]] Result<void> open(const MidiConnectionRequest& request) override;
     [[nodiscard]] Result<void> close() override;
     [[nodiscard]] Result<void> send(const NativeMidiMessage& message) override;
+    // With a controlled hook set, the hook decides how the send reacts to its control;
+    // without one, the interface's default applies.
+    [[nodiscard]] Result<void> send_controlled(const NativeMidiMessage& message,
+                                               const MidiSendControl& control) override;
     void set_message_handler(MidiMessageHandler handler) override;
     void set_stream_event_handler(MidiStreamEventHandler handler) override;
     void set_endpoint_change_handler(EndpointChangeHandler handler) override;
@@ -27,6 +31,8 @@ public:
     void set_endpoints(std::vector<MidiEndpointDescriptor> endpoints);
     void remove_endpoint(const MidiRouteIdentity& identity);
     void set_send_hook(std::function<Result<void>(const NativeMidiMessage&)> hook);
+    void set_controlled_send_hook(
+        std::function<Result<void>(const NativeMidiMessage&, const MidiSendControl&)> hook);
     void emit_received(const NativeMidiMessage& message);
     void emit_data_loss(MidiDataLossEvent event);
     void report_dropped_events(std::uint64_t count = 1);
@@ -45,6 +51,8 @@ private:
     MidiStreamEventHandler stream_event_handler_;
     EndpointChangeHandler endpoint_handler_;
     std::function<Result<void>(const NativeMidiMessage&)> send_hook_;
+    std::function<Result<void>(const NativeMidiMessage&, const MidiSendControl&)>
+        controlled_send_hook_;
     MidiTransportDiagnostics diagnostics_;
     std::uint64_t next_stream_sequence_{};
 };
