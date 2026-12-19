@@ -10,7 +10,7 @@ endif()
 if(TAUREON_CONSUMER_WITH_WMS)
     list(APPEND taureon_components WMS)
 endif()
-find_package(TaureonMidiEngine 0.3.0 EXACT CONFIG REQUIRED
+find_package(TaureonMidiEngine 0.5.0 EXACT CONFIG REQUIRED
     COMPONENTS ${taureon_components})
 
 add_executable(taureon_engine_consumer main.cpp)

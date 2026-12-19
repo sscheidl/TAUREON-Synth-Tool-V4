@@ -10,6 +10,9 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace taureon::sysex {
@@ -83,14 +86,33 @@ midi::Result<void> write_atomic(const std::filesystem::path& path,
         return midi::Result<void>::failure(std::move(result));
     }
 #else
-    if (replace_existing) std::filesystem::remove(path, error);
-    std::filesystem::rename(temporary, path, error);
+    // The temporary file reaches the disk before it takes the destination's place, so
+    // a crash leaves either the old or the new file, never a short one.
+    if (const int descriptor = ::open(temporary.c_str(), O_RDONLY); descriptor >= 0) {
+        static_cast<void>(::fsync(descriptor));
+        ::close(descriptor);
+    }
+    // rename() replaces an existing file in one step; the destination is never removed
+    // first, so a failed replace keeps the old file. Without permission to replace, a
+    // hard link claims the name only if it is still free.
+    const char* operation = replace_existing ? "rename" : "link";
+    if (replace_existing) {
+        std::filesystem::rename(temporary, path, error);
+    } else {
+        std::filesystem::create_hard_link(temporary, path, error);
+        if (!error) {
+            std::error_code ignored;
+            std::filesystem::remove(temporary, ignored);
+        }
+    }
     if (error) {
-        const auto rename_error = error;
+        const auto move_error = error;
         std::filesystem::remove(temporary, error);
-        return midi::Result<void>::failure(
-            io_error("cannot replace destination from temporary file " + path_text(temporary),
-                     path, rename_error));
+        auto result = io_error("cannot replace destination from temporary file " +
+                                   path_text(temporary),
+                               path, move_error);
+        result.native_api = operation;
+        return midi::Result<void>::failure(std::move(result));
     }
 #endif
     return midi::Result<void>::success();

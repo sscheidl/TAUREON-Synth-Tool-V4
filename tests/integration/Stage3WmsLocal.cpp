@@ -10,7 +10,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -35,9 +37,111 @@ std::vector<MidiEndpointDescriptor> find_named(
 
 bool safe_name(const std::string& name) { return name.starts_with("TAUREON S3 WMS "); }
 
+// Issue #31: one SysEx far above the per-transmission word limit must cross the temporary
+// loopback byte-exactly. The transport splits it; this side sends a single message.
+// Sender and receiver are separate transports with their own workers, so the receiver
+// is serviced while the sender is busy and the check measures the send path, not the
+// receive queue of a single instance (issue #34).
+int run_large_sysex(const std::string& input_name, const std::string& output_name,
+                    const std::size_t byte_count) {
+    if (byte_count < 2 || !safe_name(input_name) || !safe_name(output_name)) return EXIT_FAILURE;
+
+    // Declared before the transports: handlers may still run while a transport closes
+    // or unwinds, so the state they use must outlive both.
+    struct Received {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::vector<std::uint32_t> words;
+    };
+    const auto received = std::make_shared<Received>();
+
+    WmsTransport receiver;
+    WmsTransport sender;
+    const auto endpoints = receiver.enumerate();
+    if (!endpoints) return 77;
+    const auto inputs = find_named(endpoints.value(), MidiDirection::input, input_name);
+    const auto outputs = find_named(endpoints.value(), MidiDirection::output, output_name);
+    if (inputs.size() != 1 || outputs.size() != 1) return EXIT_FAILURE;
+
+    std::vector<std::uint8_t> sysex_bytes(byte_count);
+    sysex_bytes.front() = 0xF0;
+    sysex_bytes.back() = 0xF7;
+    for (std::size_t index = 1; index + 1 < byte_count; ++index) {
+        sysex_bytes[index] = static_cast<std::uint8_t>((index * 7) & 0x7F);
+    }
+    const auto encoded = sysex::encode_sysex7(
+        {sysex::SysExFrameStatus::complete, sysex_bytes, {}, static_cast<std::uint8_t>(0), false},
+        0);
+    if (!encoded) return EXIT_FAILURE;
+    std::vector<std::uint32_t> outbound_words;
+    outbound_words.reserve(encoded.value().size() * 2);
+    for (const auto& packet : encoded.value()) {
+        outbound_words.push_back(packet.word0);
+        outbound_words.push_back(packet.word1);
+    }
+
+    receiver.set_message_handler([received](const NativeMidiMessage& message) {
+        if (const auto* ump = std::get_if<UmpNativeMessage>(&message.data)) {
+            {
+                std::scoped_lock lock(received->mutex);
+                received->words.insert(received->words.end(), ump->words.begin(),
+                                       ump->words.end());
+            }
+            received->changed.notify_all();
+        }
+    });
+
+    if (!receiver.open({inputs.front().identity, std::nullopt})) return EXIT_FAILURE;
+    if (!sender.open({std::nullopt, outputs.front().identity})) return EXIT_FAILURE;
+    const auto sent = sender.send(
+        {MidiBackend::windows_midi_services, UmpNativeMessage{outbound_words}, std::nullopt});
+    bool complete = false;
+    if (sent) {
+        std::unique_lock lock(received->mutex);
+        complete = received->changed.wait_for(lock, std::chrono::seconds(30), [&] {
+            return received->words.size() >= outbound_words.size();
+        });
+    }
+    const bool sender_closed = static_cast<bool>(sender.close());
+    // Compare only after the receiver has closed, so anything delivered while it
+    // closes, such as a duplicate, is part of what is checked.
+    const bool receiver_closed = static_cast<bool>(receiver.close());
+    std::vector<std::uint32_t> observed;
+    {
+        std::scoped_lock lock(received->mutex);
+        observed = received->words;
+    }
+
+    sysex::SysEx7Assembler assembler;
+    std::vector<sysex::SysExFrame> frames;
+    for (std::size_t index = 0; index + 1 < observed.size(); index += 2) {
+        const auto produced = assembler.consume({observed[index], observed[index + 1]});
+        frames.insert(frames.end(), produced.begin(), produced.end());
+    }
+    const auto tx = sender.diagnostics();
+    const auto rx = receiver.diagnostics();
+    const bool pass = sent && complete && sender_closed && receiver_closed &&
+                      observed == outbound_words && frames.size() == 1 &&
+                      frames.front().bytes == sysex_bytes &&
+                      frames.front().status == sysex::SysExFrameStatus::complete &&
+                      tx.transmitted_messages == 1 && rx.dropped_events == 0;
+    std::cout << "{\"event\":\"stage3_wms_large_sysex\",\"bytes\":" << byte_count
+              << ",\"tx_words\":" << outbound_words.size()
+              << ",\"rx_words\":" << observed.size()
+              << ",\"send_ok\":" << (sent ? "true" : "false")
+              << ",\"rx_dropped\":" << rx.dropped_events
+              << ",\"rx_queue_high_water\":" << rx.queue_high_water_mark
+              << ",\"pass\":" << (pass ? "true" : "false") << "}" << std::endl;
+    if (!sent) std::cerr << sent.error().message << std::endl;
+    return pass ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 5 && std::string(argv[1]) == "--large-sysex") {
+        return run_large_sysex(argv[2], argv[3], static_cast<std::size_t>(std::stoul(argv[4])));
+    }
     if (argc == 4 && std::string(argv[1]) == "--assert-absent") {
         WmsTransport transport;
         const auto endpoints = transport.enumerate();

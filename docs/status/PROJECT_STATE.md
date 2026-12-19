@@ -54,7 +54,7 @@ an experimental preview: product-path MIDI/SysEx transfer and device restore are
 validated, and it is **not** a Stage-5 gate (D-026).
 
 **Engine package:** PR #14 (merged 2026-09-27) and PR #15 (merged 2026-09-28) separate the generic
-MIDI/SysEx engine into an internal CMake package, currently version 0.3.0, with
+MIDI/SysEx engine into an internal CMake package, currently version 0.5.0, with
 `include/taureon` public headers, separately reusable Core/WinMM/WMS targets, and a
 WinMM callback context that remains safe when native close fails. It is for the
 owner's own TAUREON projects, not a public SDK. The repository is public since

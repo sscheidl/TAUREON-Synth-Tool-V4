@@ -121,6 +121,13 @@ std::vector<SysExFrame> SysEx7Assembler::consume(const UmpSysEx7Packet& packet) 
     auto& state = groups_[value.group];
     std::vector<SysExFrame> frames;
 
+    if (state.discarding) {
+        // The rest of a frame that went over the limit, which was reported already.
+        if (value.status == SysEx7PacketStatus::continuation) return frames;
+        state.discarding = false;
+        if (value.status == SysEx7PacketStatus::end) return frames;
+    }
+
     if (value.status == SysEx7PacketStatus::complete) {
         if (state.active) {
             frames.push_back(malformed_sequence(value.group, std::move(state.bytes),
@@ -133,6 +140,7 @@ std::vector<SysExFrame> SysEx7Assembler::consume(const UmpSysEx7Packet& packet) 
         bytes.push_back(0xf7);
         const bool affected = state.pending_data_loss;
         state.pending_data_loss = false;
+        state.pending_from_any_group = false;
         frames.push_back({affected ? SysExFrameStatus::malformed : SysExFrameStatus::complete,
                           std::move(bytes),
                           affected ? "capture affected by data loss" : "", value.group,
@@ -150,6 +158,7 @@ std::vector<SysExFrame> SysEx7Assembler::consume(const UmpSysEx7Packet& packet) 
         state.active = true;
         state.affected_by_data_loss = state.pending_data_loss;
         state.pending_data_loss = false;
+        state.pending_from_any_group = false;
         state.bytes.assign(1, 0xf0);
         state.bytes.insert(state.bytes.end(), value.payload.begin(), value.payload.end());
         return frames;
@@ -159,12 +168,24 @@ std::vector<SysExFrame> SysEx7Assembler::consume(const UmpSysEx7Packet& packet) 
         std::vector<std::uint8_t> bytes(value.payload.begin(), value.payload.end());
         const bool affected = state.pending_data_loss;
         state.pending_data_loss = false;
+        state.pending_from_any_group = false;
         return {malformed_sequence(value.group, std::move(bytes),
                                    value.status == SysEx7PacketStatus::continuation ?
                                        "continuation without start" : "end without start",
                                    affected)};
     }
 
+    if (state.bytes.size() + value.payload.size() + 1 > max_frame_bytes_) {
+        // No room for this payload and the closing F7.
+        frames.push_back(malformed_sequence(
+            value.group, std::move(state.bytes),
+            "SysEx7 frame exceeds the limit of " + std::to_string(max_frame_bytes_) +
+                " bytes (resource_limit_exceeded); the rest is skipped",
+            state.affected_by_data_loss));
+        state = {};
+        state.discarding = value.status == SysEx7PacketStatus::continuation;
+        return frames;
+    }
     state.bytes.insert(state.bytes.end(), value.payload.begin(), value.payload.end());
     if (value.status == SysEx7PacketStatus::end) {
         state.bytes.push_back(0xf7);
@@ -180,6 +201,7 @@ std::vector<SysExFrame> SysEx7Assembler::consume(const UmpSysEx7Packet& packet) 
 
 std::vector<SysExFrame> SysEx7Assembler::finish() {
     std::vector<SysExFrame> frames;
+    bool loss_in_any_group = false;
     for (std::uint8_t group = 0; group < groups_.size(); ++group) {
         auto& state = groups_[group];
         if (state.active) {
@@ -190,13 +212,20 @@ std::vector<SysExFrame> SysEx7Assembler::finish() {
                                   "unterminated SysEx7 sequence affected by data loss" :
                                   "unterminated SysEx7 packet sequence",
                               group, state.affected_by_data_loss});
-            state = {};
+        } else if (state.pending_data_loss && state.pending_from_any_group) {
+            loss_in_any_group = true;
         } else if (state.pending_data_loss) {
             frames.push_back({SysExFrameStatus::malformed, {},
                               "capture ended after data loss without a following SysEx7 frame",
                               group, true});
-            state = {};
         }
+        state = {};
+    }
+    // A loss without a group is reported once, not once per group.
+    if (loss_in_any_group) {
+        frames.push_back({SysExFrameStatus::malformed, {},
+                          "capture ended after data loss without a following SysEx7 frame",
+                          std::nullopt, true});
     }
     return frames;
 }
@@ -204,8 +233,27 @@ std::vector<SysExFrame> SysEx7Assembler::finish() {
 void SysEx7Assembler::notify_data_loss(const std::uint8_t group) noexcept {
     if (group >= groups_.size()) return;
     auto& state = groups_[group];
-    if (state.active) state.affected_by_data_loss = true;
-    else state.pending_data_loss = true;
+    if (state.active) {
+        state.affected_by_data_loss = true;
+    } else {
+        state.pending_data_loss = true;
+        state.pending_from_any_group = false;
+    }
+}
+
+void SysEx7Assembler::notify_data_loss_all_groups() noexcept {
+    for (auto& state : groups_) {
+        if (state.active) {
+            state.affected_by_data_loss = true;
+        } else if (!state.pending_data_loss) {
+            state.pending_data_loss = true;
+            state.pending_from_any_group = true;
+        }
+    }
+}
+
+bool SysEx7Assembler::active(const std::uint8_t group) const noexcept {
+    return group < groups_.size() && groups_[group].active;
 }
 
 void SysEx7Assembler::reset() noexcept {
