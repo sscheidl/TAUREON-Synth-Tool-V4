@@ -19,6 +19,13 @@ All notable TAUREON V4 changes will be documented here.
 
 ### MIDI engine
 
+- WMS: the endpoint watcher is kept until it reports that it has stopped. It was released
+  right after `Stop()`, while Windows could still deliver device events to it, which
+  crashed the process in `Windows.Devices.Midi2.dll`.
+- WMS: a transport created right after the last one was destroyed no longer fails with
+  "Windows MIDI Services API could not be activated". The process's WinRT apartment (MTA)
+  now stays alive once a WMS transport has been used. The local test
+  `stage2_local_wms_transport_churn` replaces transports in quick succession.
 - WinMM: a route that goes away while open (MIM_CLOSE/MOM_CLOSE without `close()`, or
   a send result naming a removed device) is reported once as `selected_route_unavailable`;
   `state()` becomes `failed`, sends fail with `transport_disconnected` (a long message

@@ -45,6 +45,14 @@ if(TARGET taureon_wms_transport)
         SKIP_RETURN_CODE 77
         TIMEOUT 180)
 
+    add_test(NAME stage2_local_wms_transport_churn
+        COMMAND stage2_wms_local --churn 25)
+    set_tests_properties(stage2_local_wms_transport_churn PROPERTIES
+        LABELS "stage2;local-midi;integration;wms"
+        RESOURCE_LOCK "local-midi-environment"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 180)
+
     add_executable(stage3_wms_local Stage3WmsLocal.cpp)
     target_link_libraries(stage3_wms_local PRIVATE taureon_wms_transport)
     taureon_deploy_wms_runtime(stage3_wms_local)
