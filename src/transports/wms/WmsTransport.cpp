@@ -4,6 +4,7 @@
 #include "WmsEndpointTracker.hpp"
 #include "WmsReceiveQueue.hpp"
 #include "WmsRoutes.hpp"
+#include "WmsWatcherStop.hpp"
 #include <taureon/core/midi/RouteResolver.hpp>
 #include <taureon/core/midi/Ump.hpp>
 
@@ -12,11 +13,13 @@
 
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Devices.Enumeration.h>
 #include <winrt/Windows.Devices.Midi2.h>
 #include <winrt/Windows.Devices.Midi2.Enumeration.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -315,16 +318,60 @@ struct WmsTransport::Impl {
         }
     }
 
+    static WatcherPhase phase_of(const enumeration::MidiEndpointDeviceWatcher& device_watcher) {
+        using winrt::Windows::Devices::Enumeration::DeviceWatcherStatus;
+        switch (device_watcher.Status()) {
+        case DeviceWatcherStatus::Created:
+            return WatcherPhase::idle;
+        case DeviceWatcherStatus::Started:
+        case DeviceWatcherStatus::EnumerationCompleted:
+            return WatcherPhase::running;
+        case DeviceWatcherStatus::Stopping:
+            return WatcherPhase::stopping;
+        case DeviceWatcherStatus::Stopped:
+        case DeviceWatcherStatus::Aborted:
+            return WatcherPhase::finished;
+        }
+        return WatcherPhase::stopping;
+    }
+
+    // A watcher that did not finish stopping in time stays referenced for the life of
+    // the process: releasing it while Windows MIDI Services may still run one of its
+    // callbacks crashed in Windows.Devices.Midi2.dll (issue #54). Expected to stay empty.
+    static void keep_alive(enumeration::MidiEndpointDeviceWatcher device_watcher) noexcept {
+        try {
+            static std::mutex mutex;
+            static auto* lingering = new std::vector<enumeration::MidiEndpointDeviceWatcher>();
+            std::scoped_lock lock(mutex);
+            lingering->push_back(std::move(device_watcher));
+        } catch (...) {
+            // Out of memory: leak the reference instead of releasing it.
+            static_cast<void>(winrt::detach_abi(device_watcher));
+        }
+    }
+
+    // Worker. Our handlers are removed first, so none of them runs once this returns;
+    // then the watcher is stopped and released only after it reports Stopped or Aborted.
     void stop_watcher() noexcept {
         try {
             if (watcher) {
-                watcher.Stop();
                 if (watcher_added) watcher.Added(watcher_added);
                 if (watcher_updated) watcher.Updated(watcher_updated);
                 if (watcher_removed) watcher.Removed(watcher_removed);
                 if (watcher_completed) watcher.EnumerationCompleted(watcher_completed);
             }
         } catch (...) {
+        }
+        if (watcher) {
+            bool finished = false;
+            try {
+                finished = stop_and_wait_until_finished(
+                    [this] { return phase_of(watcher); }, [this] { watcher.Stop(); },
+                    std::chrono::seconds{5});
+            } catch (...) {
+                finished = false;
+            }
+            if (!finished) keep_alive(watcher);
         }
         watcher_added = {};
         watcher_updated = {};

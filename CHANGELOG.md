@@ -19,6 +19,12 @@ All notable TAUREON V4 changes will be documented here.
 
 ### MIDI engine
 
+- WMS: the endpoint watcher is released only after it has finished stopping. Its
+  handlers are removed first, then `Stop()` is called and the transport waits up to
+  5 s for `Stopped` or `Aborted`; a watcher that does not finish in time is kept
+  referenced instead of released. Addresses the crash in `Windows.Devices.Midi2.dll`
+  seen in the 100-cycle Stage-5 run (#54); not yet confirmed by a local run.
+
 - WinMM: a route that goes away while open (MIM_CLOSE/MOM_CLOSE without `close()`, or
   a send result naming a removed device) is reported once as `selected_route_unavailable`;
   `state()` becomes `failed`, sends fail with `transport_disconnected` (a long message
