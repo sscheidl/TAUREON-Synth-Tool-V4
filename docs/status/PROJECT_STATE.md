@@ -1,47 +1,50 @@
 # TAUREON V4 – Project State
 
-**Last updated:** 2026-10-12 (status reconciliation by Codex at Product Owner request)
+**Last updated:** 2026-10-13 (README/status update before the Product Owner-authorized PR-28 merge)
 **Maintained by:** ChatGPT Classic / Project Manager
 
-**Dependency update (2026-10-12):** this branch replaces the earlier Preview-10
+**Current implementation:** PR #27 is merged at main baseline
+`bb05a24e5c97ecf0cd1f48bdf6c2093fb56f9fc7`. The Product Owner authorized merging
+[PR #28](https://github.com/sscheidl/TAUREON-Synth-Tool-V4/pull/28) on 2026-10-13
+after updating README and status information (D-028). PR #28 replaces the PR-23 Tools-directory lookup with standard WinRT
+activation, hash-checked local deployment, supported-OS gating and explicit
+preview cleanup. Both local WMS ON/OFF software suites pass 26/26; read-only
+portable enumeration passes. See [app-local verification](WMS_APP_LOCAL_20261013.md).
+Public API redistribution remains gated; Stage 5 stays HOLD/ACTIVE with physical
+MIDI/SysEx and native visual acceptance outstanding. Exact PR-HEAD Actions evidence
+is recorded in the PR and verification report, separately from local software
+observations. Implementation commit `db0728d` passed push run `38460429599`
+(WMS OFF and ON 26/26 each) and PR run `38460545677` (26/26), with inspected logs
+and 36/36 downloaded portable-artifact file checksums. Later documentation-only
+HEAD checks are recorded in PR #28 before merge. No independent Claude Code review
+is claimed. The automatic Codex review completed with a P2 deployment-output
+rollback finding, corrected with staging/backups and focused failure regressions
+before merge. Merge acceptance does not close hardware/visual gates or accept
+the Go-live obligations for public preview-file distribution.
+
+**Dependency update (2026-10-12, merged PR #27):** replaces the earlier Preview-10
 pin with In-box Preview 11 (`0.99.92-preview.11`). Local WMS-enabled build,
 25/25 software tests after cache-pin remediation, installed consumer linkage and read-only app-local/Tools
 API fallback checks passed. See [Preview-11 verification](WMS_PREVIEW11_20261012.md)
 for exact hashes, commands and the pre-reboot limitations. Stage 5 remains
-HOLD/ACTIVE; no physical MIDI/SysEx or native visual gate is closed. The older
-repository/PR inventory below is superseded by the separate status reconciliation
-in [PR #26](https://github.com/sscheidl/TAUREON-Synth-Tool-V4/pull/26); it is not
-the current list of open PRs or SDK work to perform.
+HOLD/ACTIVE; no physical MIDI/SysEx or native visual gate is closed. Those historical
+Tools-fallback checks do not describe PR #28's activation path.
 
-**Verified `main` baseline (2026-10-12, before this documentation update):**
-`69a8a6ce1a9684514818d3066a1b86f282285fb9`, the 2026-10-11 merge of
-[PR #25](https://github.com/sscheidl/TAUREON-Synth-Tool-V4/pull/25). Its exact PR
-HEAD `fa0eb68059f9e28557eea54ecb094c6528db6313` has the same tracked tree.
-Windows CI [run 38137459793](https://github.com/sscheidl/TAUREON-Synth-Tool-V4/actions/runs/38137459793)
-was inspected including job steps and logs: whitespace and full software build
-passed, software CTest passed 24/24, and engine/consumer CTest passed 9/9, 9/9,
-2/2 and 2/2. The merge deliberately used `[skip ci]`; no separate run on the merge
-SHA is claimed. Hardware-build steps and the release job were skipped in this PR
-run. No PR or issue was open at the start of this reconciliation.
+**Repository reconciliation (2026-10-13):** PRs #18–#25 and #27 are merged. They
+include port/Monitor recovery fixes, Preview-9 then Preview-10/11 dependency work,
+Auto WMS→WinMM fallback, SysEx UI/manual Protein labels, tagged-release packaging
+and read-only MIDI-engine diagnostics. The older instruction to merge #18 → #19 →
+#20 is obsolete. [PR #26](https://github.com/sscheidl/TAUREON-Synth-Tool-V4/pull/26)
+remains a separate open status-reconciliation PR; this task does not merge it.
+The earlier main SHA `bab37a5` and runs `37047126183`/`37048217459` remain historical
+first-alpha evidence, not the current main or Preview-11 validation.
 
-**Merged alpha follow-ups:** PR #17 reconciled earlier status; PRs #18–#20 fixed
-port selection/retry and Monitor following, migrated WMS to Preview 9, added
-Monitor filters, Auto fallback, manual Protein CC labels and SysEx UI refinements.
-PR #20 also hides SysEx Manager navigation while retaining its implementation.
-PR #21 prepared alpha.2; PR #22 added tagged pre-release publishing. PR #23 now
-pins the WMS client to In-box Preview 10 (`Windows.Devices.Midi2`
-`0.99.88-preview.10`) and falls back to the installed Tools API. PR #24 adds the
-read-only Diagnostics engine check; PR #25 sanitizes its exported results.
-These changes do not establish physical MIDI/SysEx acceptance.
-
-**Latest published alpha:**
-[`v0.1.0-alpha.2`](https://github.com/sscheidl/TAUREON-Synth-Tool-V4/releases/tag/v0.1.0-alpha.2),
-published 2026-10-10 from `530d7b97d4461cb70590bd216283b56b9fefcab5`, with a
-Windows x64 ZIP and SHA-256 sums. The tag's Windows CI
-[run 38085408474](https://github.com/sscheidl/TAUREON-Synth-Tool-V4/actions/runs/38085408474)
-logs show 24/24 software tests, 9/9, 9/9, 2/2 and 2/2 engine/consumer tests,
-and release publication. This release predates PRs #23–#25: Preview-10/Tools
-fallback and the new Diagnostics check/export correction are unreleased.
+**Latest published alpha:** [`v0.1.0-alpha.2`](https://github.com/sscheidl/TAUREON-Synth-Tool-V4/releases/tag/v0.1.0-alpha.2),
+published 2026-10-10 with the Preview-9 client and no Microsoft preview API files.
+PR #28 changes source/future CI builds only; it does not replace that release ZIP,
+bump the app version, create a tag or publish a new release. Current API-free
+builds need a Windows-provided WMS API or use WinMM; installing Tools alone no
+longer supplies TAUREON's API. Stage 5 stays HOLD/ACTIVE.
 
 **First public alpha (2026-10-02):** PR #16 set the application version to
 `0.1.0-alpha.1`. The Product Owner published the GitHub pre-release
@@ -51,7 +54,7 @@ an experimental preview: product-path MIDI/SysEx transfer and device restore are
 validated, and it is **not** a Stage-5 gate (D-026).
 
 **Engine package:** PR #14 (merged 2026-09-27) and PR #15 (merged 2026-09-28) separate the generic
-MIDI/SysEx engine into an internal CMake package, currently version 0.4.0, with
+MIDI/SysEx engine into an internal CMake package, currently version 0.5.0, with
 `include/taureon` public headers, separately reusable Core/WinMM/WMS targets, and a
 WinMM callback context that remains safe when native close fails. It is for the
 owner's own TAUREON projects, not a public SDK. The repository is public since
