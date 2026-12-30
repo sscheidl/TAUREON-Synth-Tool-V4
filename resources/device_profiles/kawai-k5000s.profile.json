@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "profile_id": "kawai.k5000s",
+  "profile_version": "1.0.0",
+  "generic": false,
+  "manufacturer": "Kawai",
+  "model": "K5000S",
+  "variant": null,
+  "display_name": "Kawai K5000S",
+  "aliases": ["K5000S"],
+  "support": {
+    "detect": true,
+    "read": false,
+    "inspect": false,
+    "extract": false,
+    "modify": false,
+    "serialize": false,
+    "transfer": false,
+    "validated_restore": false
+  },
+  "metadata": {
+    "channels": [],
+    "cc": [],
+    "rpn": [],
+    "nrpn": [],
+    "bank_organization": null
+  },
+  "defaults": {
+    "midi_channel": null,
+    "sysex_inter_message_delay_ms": null
+  },
+  "warnings": [
+    "Recognition is based on the K5000S Universal MIDI Identity Reply. Device-specific read, transfer, and restore are unavailable."
+  ],
+  "recognition": {
+    "native_identity": null,
+    "universal_identity": {
+      "manufacturer_id": [64],
+      "family": 0,
+      "model": 266
+    },
+    "sysex_fingerprints": []
+  },
+  "provenance": {
+    "source": "Universal MIDI Identity Reply observed on a Kawai K5000S with ME-1 in the K5000 Library Editor hardware tests on 2026-12-30",
+    "owner": "TAUREON User / Product Owner",
+    "license": "MIT for the profile metadata",
+    "redistribution": "Profile metadata and synthetic Identity Reply tests only",
+    "acquisition": "Protocol observation from user-owned hardware using TAUREON MIDI Engine d96d252 and WinMM"
+  },
+  "protocol_module_id": null
+}

@@ -81,6 +81,21 @@ int main() {
         TAUREON_REQUIRE(!words.empty());
         TAUREON_REQUIRE(((words.front() >> 24u) & 0x0fu) == 6);
 
+        const std::vector<std::uint8_t> kawai_reply{
+            0xF0, 0x7E, 0x07, 0x06, 0x02, 0x40, 0x00, 0x00, 0x0A, 0x02,
+            0x10, 0x20, 0x30, 0x40, 0xF7};
+        TAUREON_REQUIRE(session.begin_receive());
+        session.consume(message_event(kawai_reply));
+        TAUREON_REQUIRE(session.finish_receive());
+        const auto detected_kawai = session.snapshot();
+        TAUREON_REQUIRE(detected_kawai.frames.size() == 1);
+        TAUREON_REQUIRE(detected_kawai.frames.front().bytes == kawai_reply);
+        TAUREON_REQUIRE(detected_kawai.profile_id == std::optional<std::string>{"kawai.k5000s"});
+        TAUREON_REQUIRE(detected_kawai.profile_match_status ==
+                        profiles::ProfileMatchStatus::ConfidentSuggestion);
+        TAUREON_REQUIRE(!detected_kawai.profile_supports_transfer);
+        TAUREON_REQUIRE(!detected_kawai.profile_supports_validated_restore);
+
         // The Stage-5 transfer/encode path independently keeps invalid large data invalid.
         for (const auto bytes : {64U * 1024U, 600U * 1024U, 900U * 1024U,
                                  1024U * 1024U + 257U}) {
