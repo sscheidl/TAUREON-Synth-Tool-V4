@@ -61,6 +61,10 @@ Recognition evidence is evaluated in this order after the capture integrity gate
 5. manual selection;
 6. Generic fallback.
 
+A complete, untainted Universal MIDI Identity Reply can supply the manufacturer ID, family and model
+directly from the captured or imported frame. The device address and version bytes do not participate in
+matching. The Kawai K5000S profile uses this reply for Detect.
+
 Fingerprints contain a stable ID, byte offset and an array of byte values `0..255`. Equal candidates produce
 `Ambiguous`; registration order is irrelevant. Port/display names and backend route identities are never device
 identity evidence.

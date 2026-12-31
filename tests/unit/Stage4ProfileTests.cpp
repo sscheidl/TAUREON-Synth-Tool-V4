@@ -57,10 +57,11 @@ sysex::SysExFrame unknown_frame() {
 void schema_and_registry_validation() {
     auto registry = load_registry();
     const auto profiles = registry.profiles();
-    TAUREON_REQUIRE(profiles.size() == 3);
+    TAUREON_REQUIRE(profiles.size() == 4);
     TAUREON_REQUIRE(profiles[0].profile_id == "generic");
-    TAUREON_REQUIRE(profiles[1].profile_id == "novation.summit");
-    TAUREON_REQUIRE(profiles[2].profile_id == "waldorf.protein");
+    TAUREON_REQUIRE(profiles[1].profile_id == "kawai.k5000s");
+    TAUREON_REQUIRE(profiles[2].profile_id == "novation.summit");
+    TAUREON_REQUIRE(profiles[3].profile_id == "waldorf.protein");
     TAUREON_REQUIRE(profiles[0].generic);
     TAUREON_REQUIRE(!profiles[1].generic);
     const auto* protein = registry.find("waldorf.protein");
@@ -211,6 +212,54 @@ void deterministic_matching_and_isolation() {
     TAUREON_REQUIRE(ambiguous.evidence[1].profile_id == "test.summit-clone");
 }
 
+void kawai_identity_reply_matching() {
+    auto registry = load_registry();
+    const auto* kawai = registry.find("kawai.k5000s");
+    TAUREON_REQUIRE(kawai != nullptr);
+    SupportClaims detect_only;
+    detect_only.detect = true;
+    TAUREON_REQUIRE(kawai->support == detect_only);
+    TAUREON_REQUIRE(!kawai->protocol_module_id);
+
+    // Synthetic device address and version bytes with the model fields observed on hardware.
+    const sysex::SysExFrame reply{sysex::SysExFrameStatus::complete,
+        {0xF0, 0x7E, 0x12, 0x06, 0x02, 0x40, 0x00, 0x00, 0x0A, 0x02,
+         0x01, 0x23, 0x45, 0x67, 0xF7}, {}, std::nullopt, false};
+    const auto match = registry.match(reply);
+    TAUREON_REQUIRE(match.status == ProfileMatchStatus::ConfidentSuggestion);
+    TAUREON_REQUIRE(match.selected_profile_id == std::optional<std::string>{"kawai.k5000s"});
+    TAUREON_REQUIRE(match.evidence.size() == 1);
+    TAUREON_REQUIRE(match.evidence.front().kind == ProfileEvidenceKind::universal_identity);
+
+    auto other_model = reply;
+    other_model.bytes[9] = 0x03;
+    TAUREON_REQUIRE(registry.match(other_model).status == ProfileMatchStatus::GenericFallback);
+
+    auto wrong_header = reply;
+    wrong_header.bytes[4] = 0x01;
+    TAUREON_REQUIRE(registry.match(wrong_header).status == ProfileMatchStatus::GenericFallback);
+
+    auto short_reply = reply;
+    short_reply.bytes.erase(short_reply.bytes.end() - 2);
+    TAUREON_REQUIRE(registry.match(short_reply).status == ProfileMatchStatus::GenericFallback);
+
+    auto tainted = reply;
+    tainted.affected_by_data_loss = true;
+    TAUREON_REQUIRE(registry.match(tainted).status == ProfileMatchStatus::Invalid);
+
+    // An extended manufacturer ID changes the offsets of both 14-bit fields.
+    auto extended_profile = *kawai;
+    extended_profile.profile_id = "test.extended-identity";
+    extended_profile.recognition.universal_identity =
+        UniversalIdentityEvidence{{0x00, 0x01, 0x02}, 0x181, 0x283};
+    TAUREON_REQUIRE(registry.register_profile(std::move(extended_profile)));
+    const sysex::SysExFrame extended_reply{sysex::SysExFrameStatus::complete,
+        {0xF0, 0x7E, 0x12, 0x06, 0x02, 0x00, 0x01, 0x02, 0x01, 0x03, 0x03, 0x05,
+         0x01, 0x23, 0x45, 0x67, 0xF7}, {}, std::nullopt, false};
+    TAUREON_REQUIRE(registry.match(extended_reply).selected_profile_id ==
+                    std::optional<std::string>{"test.extended-identity"});
+}
+
 void capability_and_taint_safety() {
     auto registry = load_registry();
     const auto* summit = registry.find("novation.summit");
@@ -254,6 +303,7 @@ int main() {
     return taureon::test::run([] {
         schema_and_registry_validation();
         deterministic_matching_and_isolation();
+        kawai_identity_reply_matching();
         capability_and_taint_safety();
     });
 }

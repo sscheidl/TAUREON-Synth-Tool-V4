@@ -3,6 +3,7 @@
 #include "ProfileLoader.hpp"
 
 #include <algorithm>
+#include <span>
 #include <system_error>
 
 namespace taureon::profiles {
@@ -21,6 +22,35 @@ bool fingerprint_matches(const SysExFingerprint& fingerprint,
     }
     return std::equal(fingerprint.bytes.begin(), fingerprint.bytes.end(),
                       bytes.begin() + static_cast<std::ptrdiff_t>(fingerprint.offset));
+}
+
+std::optional<UniversalIdentityEvidence> decode_universal_identity_reply(
+    const std::span<const std::uint8_t> bytes) {
+    constexpr std::size_t short_reply_size = 15;
+    constexpr std::size_t extended_reply_size = 17;
+    constexpr std::size_t manufacturer_start = 5;
+
+    if ((bytes.size() != short_reply_size && bytes.size() != extended_reply_size) ||
+        bytes.front() != 0xF0 || bytes[1] != 0x7E || bytes[3] != 0x06 ||
+        bytes[4] != 0x02 || bytes.back() != 0xF7) {
+        return std::nullopt;
+    }
+
+    const std::size_t manufacturer_size = bytes[manufacturer_start] == 0 ? 3 : 1;
+    if (bytes.size() != short_reply_size + manufacturer_size - 1 ||
+        std::any_of(bytes.begin() + 1, bytes.end() - 1,
+                    [](const auto byte) { return byte >= 0x80; })) {
+        return std::nullopt;
+    }
+
+    const auto manufacturer = bytes.subspan(manufacturer_start, manufacturer_size);
+    const auto family_start = manufacturer_start + manufacturer_size;
+    const auto decode_code = [&bytes](const std::size_t offset) {
+        return static_cast<std::uint16_t>(bytes[offset] | (bytes[offset + 1] << 7));
+    };
+    return UniversalIdentityEvidence{{manufacturer.begin(), manufacturer.end()},
+                                     decode_code(family_start),
+                                     decode_code(family_start + 2)};
 }
 
 } // namespace
@@ -154,11 +184,13 @@ ProfileMatchResult ProfileRegistry::match(const sysex::SysExFrame& frame,
         if (!candidates.empty()) return with_overridden_manual(from_candidates(candidates));
     }
 
-    if (input.universal_identity) {
+    auto universal_identity = input.universal_identity;
+    if (!universal_identity) universal_identity = decode_universal_identity_reply(frame.bytes);
+    if (universal_identity) {
         std::vector<std::pair<const DeviceProfile*, ProfileMatchEvidence>> candidates;
         for (const auto& [id, profile] : profiles_) {
             if (profile.generic || !profile.recognition.universal_identity ||
-                *profile.recognition.universal_identity != *input.universal_identity) continue;
+                *profile.recognition.universal_identity != *universal_identity) continue;
             candidates.push_back({&profile,
                                   {id, ProfileEvidenceKind::universal_identity,
                                    "exact Universal MIDI Identity evidence"}});
