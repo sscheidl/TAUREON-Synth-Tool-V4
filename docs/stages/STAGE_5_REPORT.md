@@ -892,3 +892,14 @@ of native 200%. It does not establish a full B-4 closure or a native 200% pass.
 The original Stage-5 gate remains open pending formal visual disposition and
 physical product-path evidence. B-3 and B-5 remain **CLOSED**, B-4 remains
 **PARTIAL**, Stage 5 remains **HOLD/ACTIVE**, and Stage 6 has not begun.
+
+## B-4 Product Owner acceptance — 2026-12-31
+
+The Product Owner **closed B-4** under [D-029](../status/DECISION_LOG.md). The decision
+accepts the existing native Windows 125% inspection of all seven 1920x1080
+workspaces and the documented [native 150% impression test](../status/ALPHA_FEEDBACK_20261006.md#display-scaling-disposition).
+Native 200% is outside the approved B-4 scope. The earlier process-local 200%
+captures remain software evidence.
+
+Stage 5 remains **HOLD/ACTIVE** pending the Product Owner's physical MIDI/SysEx
+validation through the TAUREON V4 product path.

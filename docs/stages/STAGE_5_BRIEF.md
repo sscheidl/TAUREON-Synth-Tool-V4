@@ -516,9 +516,11 @@ Using only approved local diagnostic endpoints/loopbacks:
 
 - test model indices, roles, row insertion/removal/reset, filtering, sorting, and selection preservation;
 - test shutdown with queued model batches;
-- capture/inspect the main workspaces at 1920x1080 and 125%, 150%, and 200% scaling where the environment permits;
+- capture and inspect the main workspaces at 1920x1080 and native Windows scaling of 125% and 150% for B-4.
 - verify no clipped critical controls, unreadable fonts, color-only state, broken focus order, or unusable high-density table;
 - record environment limitations instead of fabricating a pass.
+
+The Product Owner excluded native 200% from the B-4 acceptance scope in [D-029](../status/DECISION_LOG.md).
 
 ### 15.6 Build and regression
 

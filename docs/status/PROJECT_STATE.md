@@ -1,9 +1,9 @@
 # TAUREON V4 – Project State
 
-**Last updated:** 2026-10-13 (README/status update before the Product Owner-authorized PR-28 merge)
+**Last updated:** 2026-12-31 (B-4 visual acceptance, D-029)
 **Maintained by:** ChatGPT Classic / Project Manager
 
-**Current implementation:** PR #27 is merged at main baseline
+**Implementation snapshot (2026-10-13):** PR #27 is merged at main baseline
 `bb05a24e5c97ecf0cd1f48bdf6c2093fb56f9fc7`. The Product Owner authorized merging
 [PR #28](https://github.com/sscheidl/TAUREON-Synth-Tool-V4/pull/28) on 2026-10-13
 after updating README and status information (D-028). PR #28 replaces the PR-23 Tools-directory lookup with standard WinRT
@@ -92,8 +92,8 @@ Implementation lead: Codex
 Target: Generic profile plus exactly one Novation Summit data profile
 
 Stage 5 – Qt 6 Product GUI
-Status: HOLD/ACTIVE — Block A merged; B-3 closed (PR #12 threads resolved and merged 2026-09-28); B-5 closed
-Gate: HOLD — formal B-4 disposition and product-path hardware evidence remain
+Status: HOLD/ACTIVE — Block A merged; B-3, B-4 and B-5 closed
+Gate: HOLD — product-path hardware evidence remains
 Implementation lead: Codex
 ```
 
@@ -144,13 +144,11 @@ Block-B disposition on the Product Owner's Windows machine:
   immutable code SHA `7af5dcc0df6878b9bf9cb7263770126a7f5ecc8f` applied the gate
   for both backends and passed with negative slopes, no sustained growth, zero drops and
   zero late callbacks. Both Windows-CI runs on the same SHA are green.
-- B-4 **PARTIAL:** all seven 1920x1080 workspaces pass native Windows 125% inspection.
-  Effective 150% and 200% Qt simulations also fit and remain usable, but native Windows
-  inspection must be distinguished from those simulations. The later
-  [alpha feedback](ALPHA_FEEDBACK_20261006.md#display-scaling-disposition) records
-  the Product Owner's completed native 150% impression test and deferral of native
-  200% for the alpha. This is not a recorded full Stage-5 B-4 closure; no native
-  200% pass or Stage-5 gate is claimed.
+- B-4 **CLOSED for the approved scope** (D-029, 2026-12-31). All seven 1920x1080
+  workspaces passed native Windows 125% inspection. The Product Owner accepted the
+  documented [native 150% impression test](ALPHA_FEEDBACK_20261006.md#display-scaling-disposition).
+  Native 200% is outside the B-4 acceptance scope. The retained 200% Qt simulation
+  remains historical software evidence.
 - B-5 **CLOSED:** the measured minimum changed from 1170x903 to 758x419 logical pixels;
   captures at DPR 1.25, 1.5, and 2.0 are now exactly 1920x1080.
 
@@ -267,10 +265,8 @@ crashed after about 1:46 min with `0xc0000005` in `Windows.Devices.Midi2.dll` 1.
 current `main`. Cause open, tracked in
 [issue #54](https://github.com/sscheidl/TAUREON-Synth-Tool-V4/issues/54).**
 
-The Stage-5 gate still requires Product-Owner acceptance that automated or hosted
-runs cannot supply: a formal B-4 disposition and product-path physical MIDI/SysEx
-evidence. Native 150% impression testing is recorded; native 200% was deferred
-for the alpha, not passed. The alpha disposition does not close Stage 5.
+The Stage-5 gate still requires Product-Owner validation of physical MIDI/SysEx
+through the TAUREON V4 product path. The visual B-4 acceptance is recorded in D-029.
 
 No known Stage-4 implementation P0/P1 exists. Stage 4 is PASS/CLOSED at revision `986115d` after the mandatory
 Claude Code architecture review, with FU-3 carried forward as a non-blocking Stage-5 GUI/evidence refinement.
@@ -305,11 +301,10 @@ backend-specific, without WinMM/WMS correlation.
   bounded Summit profile, and the User-approved read-only fixture were accepted. FU-3 (P3) requires the future
   Stage-5 GUI to disclose a manual selection overridden by stronger fingerprint evidence and offer saved-binding
   promotion; the matching order itself remains unchanged.
-- **Stage 5:** B-3 is closed: targeted review accepted the code remediation for all three
-  PR-#12 P1 findings, its immutable-SHA CI and retained 100-cycle-soak conditions pass,
-  and the threads were formally resolved on 2026-09-28. Formal B-4 disposition
-  and product-path physical-device evidence remain; the alpha's native 150%
-  impression and deferred 200% scope are recorded separately.
+- **Stage 5:** B-3 is closed after the PR-#12 review, exact-commit CI, retained
+  100-cycle soak, and review-thread resolution on 2026-09-28. B-4 is closed for
+  the Product Owner-approved native 125% and 150% scope. Product-path
+  physical-device evidence remains outstanding.
 
 ## Stage 0 evidence correction (2026-08-24)
 
@@ -321,13 +316,10 @@ evidence and the review record changed. Details in [`STAGE_0_REPORT.md`](../stag
 
 ## Exact next action
 
-Keep Stage 5 at **HOLD/ACTIVE**. Reconcile formal B-4 acceptance with the Product
-Owner's recorded native 150% impression and alpha-only 200% deferral; do not
-represent the deferral as a pass. Handle alpha.2 feedback through issues and
-focused pull requests. Preview-10 support and PRs #18–#25 are already merged;
-there is no remaining stacked-PR merge or SDK re-pin task. Any product-path
-physical MIDI/SysEx work still requires its own safe, explicit scope. A later
-release is needed to distribute PRs #23–#25. Do not begin Stage 6.
+Keep Stage 5 at **HOLD/ACTIVE**. Define the scope for the Product Owner's
+physical MIDI/SysEx validation through the TAUREON V4 product path and record
+the results. Handle alpha.2 feedback through issues and focused pull requests.
+A later release is needed to distribute PRs #23–#25. Do not begin Stage 6.
 
 ## Hardware validation
 
